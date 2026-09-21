@@ -1,0 +1,56 @@
+services:
+
+  # ── Postgres ────────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       reddit_bot
+      POSTGRES_USER:     bot_user
+      POSTGRES_PASSWORD: bot_password   # override via .env in production!
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bot_user -d reddit_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Reddit Bot + Web UI ─────────────────────────────────────────────────────
+  bot:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy     # wait for Postgres to be ready
+    ports:
+      - "5000:5000"                    # Web UI at http://localhost:5000
+    environment:
+      # ── Postgres (matches the db service above) ──
+      DATABASE_URL: postgresql://bot_user:bot_password@db:5432/reddit_bot
+
+      # ── Reddit API credentials (override here or in a .env file) ──
+      REDDIT_CLIENT_ID:     ${REDDIT_CLIENT_ID}
+      REDDIT_CLIENT_SECRET: ${REDDIT_CLIENT_SECRET}
+      REDDIT_USERNAME:      ${REDDIT_USERNAME}
+      REDDIT_PASSWORD:      ${REDDIT_PASSWORD}
+      REDDIT_USER_AGENT:    ${REDDIT_USER_AGENT:-python:reddit-trigger-bot:v1.0}
+
+      # ── Web UI auth (set a password for public deployments) ──
+      WEB_UI_USERNAME: ${WEB_UI_USERNAME:-admin}
+      WEB_UI_PASSWORD: ${WEB_UI_PASSWORD:-}
+
+      # ── Optional tuning ──
+      DB_POLL_INTERVAL: ${DB_POLL_INTERVAL:-10}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5000/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    volumes:
+      - bot_logs:/app/bot.log          # persist logs across restarts
+
+volumes:
+  postgres_data:   # durable DB storage
+  bot_logs:        # durable log storage
