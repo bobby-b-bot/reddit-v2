@@ -54,7 +54,7 @@ reddit-trigger-bot/               ← repo root
 
 ### 1. Clone the repo
 ```bash
-git clone https://github.com/your-username/reddit-trigger-bot.git
+git clone https://github.com/fzanettini/reddit-trigger-bot.git
 cd reddit-trigger-bot
 ```
 
