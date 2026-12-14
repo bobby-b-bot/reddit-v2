@@ -86,8 +86,8 @@ AUTHOR_COOLDOWN_HOURS      = _float("AUTHOR_COOLDOWN_HOURS", 0)   # off by defau
 MAX_REPLIES_PER_SUBMISSION = _int("MAX_REPLIES_PER_SUBMISSION", 0)   # off by default
 
 # ── Matching ──
-# substring: a trigger matches anywhere in the text ("bobby" matches "Bobbyb")
-# word:      only whole words/phrases ("bobby" does not match "Bobbyb")
+# substring: a trigger matches anywhere in the text ("cat" matches "Catnip")
+# word:      only whole words/phrases ("cat" does not match "Catnip")
 TRIGGER_MATCH = _choice("TRIGGER_MATCH", "substring", {"substring", "word"})
 
 # Reply when someone tags the bot (u/<REDDIT_USERNAME>) anywhere on Reddit

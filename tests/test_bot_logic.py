@@ -324,14 +324,14 @@ class TestCommentHandler:
     # ── Matching mode ──
     def test_substring_mode_matches_inside_words(self, fake_db, monkeypatch):
         monkeypatch.setattr(config, "TRIGGER_MATCH", "substring")
-        watcher = FakeWatcher(trigger_words=["bobby"])
-        assert handler_for(watcher).handle(make_comment(body="Bobbyb!")) is True
-        assert fake_db.save_replied_id.call_args.kwargs["trigger"] == "bobby"
+        watcher = FakeWatcher(trigger_words=["cat"])
+        assert handler_for(watcher).handle(make_comment(body="Catnip!")) is True
+        assert fake_db.save_replied_id.call_args.kwargs["trigger"] == "cat"
 
     def test_word_mode_does_not(self, fake_db, monkeypatch):
         monkeypatch.setattr(config, "TRIGGER_MATCH", "word")
-        watcher = FakeWatcher(trigger_words=["bobby"])
-        assert handler_for(watcher).handle(make_comment(body="Bobbyb!")) is False
+        watcher = FakeWatcher(trigger_words=["cat"])
+        assert handler_for(watcher).handle(make_comment(body="Catnip!")) is False
 
 
 @pytest.mark.usefixtures("limits")

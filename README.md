@@ -207,10 +207,10 @@ All rate limits are off (`0`) by default. Without them, the only brakes are Redd
 
 | Trigger | Comment | `substring` (default) | `word` |
 |---|---|---|---|
-| `bobby` | "Bobbyb" | ✅ | ❌ |
-| `bobbyb` | "BOBBYB!" / "BobbyB's" | ✅ | ✅ |
+| `cat` | "Catnip" | ✅ | ❌ |
+| `catnip` | "CATNIP!" / "Catnip's" | ✅ | ✅ |
 | `help` | "that's helpful" | ✅ | ❌ |
-| `bobby b` | "Bobbyb" | ❌ (the space matters) | ❌ |
+| `cat nip` | "Catnip" | ❌ (the space matters) | ❌ |
 
 With `substring`, keep triggers specific: a short trigger like `help` also fires on "helpful" and "helping".
 

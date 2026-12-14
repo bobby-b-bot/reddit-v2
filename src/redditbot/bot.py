@@ -35,7 +35,7 @@ def _compile_triggers(
     Compile each trigger into a case-insensitive regex. Any run of whitespace
     in a phrase matches any run of whitespace in the text.
 
-    whole_words=False: matches anywhere ("bobby" matches "Bobbyb", "help" matches "helpful")
+    whole_words=False: matches anywhere ("cat" matches "Catnip", "help" matches "helpful")
     whole_words=True:  matches whole words/phrases only ("help me" matches "Help me!"
                        but not "help meat" or "helpme")
     """

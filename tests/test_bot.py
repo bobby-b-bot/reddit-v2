@@ -51,18 +51,18 @@ class TestBothModes:
 
 
 class TestSubstringMode:
-    """The old bot's behaviour: a trigger matches anywhere in the text."""
+    """Default mode: a trigger matches anywhere in the text, even inside a word."""
 
-    @pytest.mark.parametrize("text", ["Bobbyb", "BOBBYB!", "hey bobbyb's back", "u/BobbyB_bot"])
+    @pytest.mark.parametrize("text", ["Catnip", "CATNIP!", "my catnip's gone", "u/Catnip_bot"])
     def test_matches_inside_words(self, text):
-        assert contains_trigger(text, ["bobby"], whole_words=False) is True
+        assert contains_trigger(text, ["cat"], whole_words=False) is True
 
     def test_partial_words_match(self):
         assert contains_trigger("I am a helper", ["help"], whole_words=False) is True
         assert contains_trigger("help meat is tasty", ["help me"], whole_words=False) is True
 
     def test_space_in_trigger_still_required(self):
-        assert contains_trigger("Bobbyb", ["bobby b"], whole_words=False) is False
+        assert contains_trigger("Catnip", ["cat nip"], whole_words=False) is False
 
 
 class TestWordMode:
@@ -78,20 +78,20 @@ class TestWordMode:
 
     def test_whole_word_inside_punctuation(self):
         assert contains_trigger('"how do I" do this?', ["how do I"], whole_words=True) is True
-        assert contains_trigger("BobbyB's back", ["bobbyb"], whole_words=True) is True
+        assert contains_trigger("Catnip's gone", ["catnip"], whole_words=True) is True
 
     def test_does_not_match_inside_word(self):
-        assert contains_trigger("Bobbyb", ["bobby"], whole_words=True) is False
+        assert contains_trigger("Catnip", ["cat"], whole_words=True) is False
 
 
 class TestModeSetting:
     def test_substring_setting(self, monkeypatch):
         monkeypatch.setattr(config, "TRIGGER_MATCH", "substring")
-        assert contains_trigger("Bobbyb", ["bobby"]) is True
+        assert contains_trigger("Catnip", ["cat"]) is True
 
     def test_word_setting(self, monkeypatch):
         monkeypatch.setattr(config, "TRIGGER_MATCH", "word")
-        assert contains_trigger("Bobbyb", ["bobby"]) is False
+        assert contains_trigger("Catnip", ["cat"]) is False
 
     def test_default_is_substring(self):
         assert config._choice("UNSET_FOR_TEST", "substring", {"substring", "word"}) == "substring"
