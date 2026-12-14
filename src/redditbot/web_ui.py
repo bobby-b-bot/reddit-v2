@@ -16,11 +16,11 @@ import hashlib
 import hmac
 import logging
 import os
-import re
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from redditbot import bot_state, config, db
+from redditbot import bot_state, config, db, defaults
+from redditbot.validation import clean_config, validate_config
 
 log = logging.getLogger(__name__)
 
@@ -65,60 +65,13 @@ def _auth_required(f):
 # ─────────────────────────────────────────────
 #  Validation
 # ─────────────────────────────────────────────
-_SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9_]{2,21}$")
-_USERNAME_RE  = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
-_MAX_RESPONSE_LEN = 10_000  # Reddit's comment length limit
-_MAX_TRIGGER_LEN  = 100
-_MAX_ITEMS = 500
 # Largest accepted request body. 500 responses of 10,000 characters is ~5 MB of
 # JSON (more if non-ASCII is \u-escaped), so 6 MB leaves room for a full config.
 MAX_REQUEST_BYTES = 6 * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 
-
-def _validate(data: dict) -> str | None:
-    """Return an error message string, or None if valid. Values are checked after stripping."""
-    if not isinstance(data, dict):
-        return "Body must be a JSON object"
-
-    for key in ("subreddits", "trigger_words", "responses", "blocked_users"):
-        required = key != "blocked_users"
-        if key not in data:
-            if required:
-                return f"Missing key: '{key}'"
-            continue
-        items = data[key]
-        if not isinstance(items, list):
-            return f"'{key}' must be a list"
-        if required and not items:
-            return f"'{key}' must not be empty"
-        if len(items) > _MAX_ITEMS:
-            return f"'{key}' has too many items (max {_MAX_ITEMS})"
-        if not all(isinstance(item, str) and item.strip() for item in items):
-            return f"All items in '{key}' must be non-empty strings"
-
-    for name in data["subreddits"]:
-        if not _SUBREDDIT_RE.match(name.strip().removeprefix("r/")):
-            return f"Invalid subreddit name: {name.strip()!r}"
-    for name in data.get("blocked_users", []):
-        if not _USERNAME_RE.match(name.strip().removeprefix("u/")):
-            return f"Invalid username: {name.strip()!r}"
-    for trigger in data["trigger_words"]:
-        if len(trigger.strip()) > _MAX_TRIGGER_LEN:
-            return f"Trigger words must be at most {_MAX_TRIGGER_LEN} characters"
-    for resp in data["responses"]:
-        if len(resp.strip()) > _MAX_RESPONSE_LEN:
-            return f"Responses must be at most {_MAX_RESPONSE_LEN} characters"
-    return None
-
-
-def _clean(items: list[str], prefix: str = "") -> list[str]:
-    """Strip whitespace and an optional r/ or u/ prefix, dropping duplicates (order kept)."""
-    seen: dict[str, None] = {}
-    for item in items:
-        seen.setdefault(item.strip().removeprefix(prefix), None)
-    return list(seen)
-
+# The rules themselves live in validation.py (shared with the defaults file).
+_validate = validate_config
 
 # ─────────────────────────────────────────────
 #  Routes
@@ -149,7 +102,7 @@ def health():
 def _branding() -> dict[str, str]:
     """Branding is read once, on first use (after logging is set up, so warnings show)."""
     if "BRANDING" not in app.config:
-        app.config["BRANDING"] = config.branding()
+        app.config["BRANDING"] = config.branding(file_values=defaults.load()["branding"])
     return app.config["BRANDING"]
 
 
@@ -198,12 +151,7 @@ def save_data():
         return jsonify({"error": error}), 422
 
     try:
-        db.save_bot_data(
-            subreddits    = _clean(data["subreddits"], "r/"),
-            trigger_words = _clean(data["trigger_words"]),
-            responses     = _clean(data["responses"]),
-            blocked_users = _clean(data.get("blocked_users", []), "u/"),
-        )
+        db.save_bot_data(**clean_config(data))
     except Exception:
         log.exception("Error saving bot config to DB")
         return jsonify({"error": "Could not save config — check the server logs."}), 500

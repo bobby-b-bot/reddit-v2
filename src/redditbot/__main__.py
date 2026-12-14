@@ -14,7 +14,7 @@ import sys
 import threading
 from pathlib import Path
 
-from redditbot import bot, config, db, web_ui
+from redditbot import bot, config, db, defaults, web_ui
 
 log = logging.getLogger("redditbot")
 
@@ -39,6 +39,14 @@ def main() -> None:
     missing = config.missing_credentials()
     if missing:
         log.error("Missing required environment variables: %s (see .env.example)", ", ".join(missing))
+        sys.exit(1)
+
+    # Check the first-run defaults file now, so a mistake in it is a clear
+    # one-line error instead of a traceback from inside db.init().
+    try:
+        defaults.load()
+    except ValueError as err:
+        log.error("%s", err)
         sys.exit(1)
 
     # ── Initialise Postgres (creates/migrates tables, seeds defaults) ──

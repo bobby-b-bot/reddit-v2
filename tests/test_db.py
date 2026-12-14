@@ -19,14 +19,3 @@ class TestInit:
         with pytest.raises(RuntimeError, match="DATABASE_URL"):
             db.init()
 
-
-class TestDefaults:
-    def test_defaults_cover_all_config_keys(self):
-        assert set(db._DEFAULTS) == set(db.CONFIG_KEYS)
-
-    def test_required_defaults_are_non_empty_lists(self):
-        for key in ("subreddits", "trigger_words", "responses"):
-            assert isinstance(db._DEFAULTS[key], list) and db._DEFAULTS[key]
-
-    def test_blocked_users_default_is_list(self):
-        assert db._DEFAULTS["blocked_users"] == []

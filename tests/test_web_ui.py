@@ -6,6 +6,7 @@ Tests for the Flask Web UI.
 """
 
 import base64
+import json
 
 import pytest
 
@@ -132,6 +133,18 @@ class TestBrandingPage:
         html = self._page(app_client, monkeypatch, BRAND_NAME="<script>alert(1)</script>")
         assert "<script>alert(1)</script>" not in html
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+    def test_branding_from_defaults_file(self, app_client, monkeypatch, tmp_path):
+        file = tmp_path / "defaults.json"
+        file.write_text(json.dumps({
+            **VALID_PAYLOAD,
+            "branding": {"name": "FileBot", "icon": "🦉", "accent_color": "#1e90ff"},
+        }), encoding="utf-8")
+        for var in ("BRAND_NAME", "BRAND_ICON", "BRAND_ACCENT_COLOR"):
+            monkeypatch.delenv(var, raising=False)
+        html = self._page(app_client, monkeypatch, BOT_DEFAULTS_FILE=str(file))
+        assert "🦉 FileBot <span>Control Panel</span>" in html
+        assert "--brand-accent: #1e90ff;" in html
 
     def test_branding_is_read_once(self, app_client, monkeypatch):
         self._page(app_client, monkeypatch, BRAND_NAME="First")

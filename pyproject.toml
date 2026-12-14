@@ -35,7 +35,7 @@ reddit-bot = "redditbot.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-redditbot = ["templates/*.html"]
+redditbot = ["templates/*.html", "defaults.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

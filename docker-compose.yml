@@ -70,6 +70,10 @@ services:
       BRAND_ICON:         ${BRAND_ICON:-}
       BRAND_LOGO_URL:     ${BRAND_LOGO_URL:-}
       BRAND_ACCENT_COLOR: ${BRAND_ACCENT_COLOR:-}
+
+      # First-run defaults file inside the container; empty = the one built into the image.
+      # To use your own, mount it (e.g. ./my-defaults.json:/app/defaults.json:ro) and point here.
+      BOT_DEFAULTS_FILE: ${BOT_DEFAULTS_FILE:-}
     # Logs go to stdout: view them with `docker compose logs -f bot`
 
 volumes:

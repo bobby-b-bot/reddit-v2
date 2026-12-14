@@ -118,34 +118,48 @@ _HEX_COLOR_RE  = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _LOGO_URL_RE   = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
-def branding(env: Mapping[str, str] = os.environ) -> dict[str, str]:
-    """
-    Web UI branding from BRAND_* variables. Invalid values are logged and
-    replaced by the default, so a typo never breaks or injects into the page.
-    """
+def _check_brand(key: str, value: str, source: str) -> str | None:
+    """The value to use for branding *key*, or None (with a warning) if invalid."""
     log = logging.getLogger(__name__)
+    if key == "icon" and value.lower() == "none":
+        return ""  # "none" hides the icon
+    if key in _BRAND_MAX_LEN and len(value) > _BRAND_MAX_LEN[key]:
+        log.warning("%s is longer than %d characters — ignoring it.", source, _BRAND_MAX_LEN[key])
+        return None
+    if key == "accent_color" and not _HEX_COLOR_RE.match(value):
+        log.warning("%s=%r is not a hex colour like #ff4500 — ignoring it.", source, value)
+        return None
+    if key == "logo_url" and not _LOGO_URL_RE.match(value):
+        log.warning("%s must be an http(s):// URL — ignoring it.", source)
+        return None
+    return value
+
+
+def branding(
+    env: Mapping[str, str] = os.environ,
+    file_values: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """
+    Web UI branding. For each setting, a BRAND_* variable wins over the
+    defaults file's "branding" section (file_values), which wins over the
+    built-in default. Invalid values are logged and skipped, so a typo never
+    breaks or injects into the page.
+    """
     result = dict(BRAND_DEFAULTS)
     for key in BRAND_DEFAULTS:
         var = f"BRAND_{key.upper()}"
-        value = env.get(var, "").strip()
-        if not value:
-            continue  # unset or empty (Compose passes unset ${VAR} as "") → default
-
-        if key == "icon" and value.lower() == "none":
-            result[key] = ""  # BRAND_ICON=none hides the icon
-            continue
-        if key in _BRAND_MAX_LEN and len(value) > _BRAND_MAX_LEN[key]:
-            log.warning("%s is longer than %d characters — using the default.", var, _BRAND_MAX_LEN[key])
-            continue
-        if key == "accent_color" and not _HEX_COLOR_RE.match(value):
-            log.warning("%s=%r is not a hex colour like #ff4500 — using the default.", var, value)
-            continue
-        if key == "logo_url" and not _LOGO_URL_RE.match(value):
-            log.warning("%s must be an http(s):// URL — ignoring it.", var)
-            continue
-        result[key] = value
+        candidates = (
+            ((file_values or {}).get(key, ""), f"branding.{key} in the defaults file"),
+            (env.get(var, ""), var),  # last, so it wins
+        )
+        for raw, source in candidates:
+            value = raw.strip()
+            if not value:
+                continue  # unset or empty (Compose passes unset ${VAR} as "")
+            checked = _check_brand(key, value, source)
+            if checked is not None:
+                result[key] = checked
     return result
-
 
 def missing_credentials() -> list[str]:
     """Names of required Reddit credential variables that are not set."""

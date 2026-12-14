@@ -25,6 +25,8 @@ import os
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from redditbot import defaults
+
 log = logging.getLogger(__name__)
 
 _pool: ConnectionPool | None = None
@@ -33,20 +35,6 @@ CONFIG_KEYS = ("subreddits", "trigger_words", "responses", "blocked_users")
 
 # Why the bot replied: a trigger word matched, or someone tagged it.
 SOURCES = ("keyword", "mention")
-
-# Written to the DB on first run only. r/test is a safe sandbox for trying the bot.
-_DEFAULTS = {
-    "subreddits":    ["test"],
-    "trigger_words": ["help me", "anyone know", "how do I", "confused about"],
-    "responses": [
-        "Hey! Sounds like you might need a hand. Check out the wiki — it has tons of great resources!",
-        "Great question! The community here is super helpful. Have you tried searching the subreddit first?",
-        "I saw this come up before! You might find an answer by searching older posts.",
-        "This is a common topic! Feel free to drop more details and someone will jump in to help.",
-        "Good luck with this! The folks here are knowledgeable — you'll get an answer soon. 😊",
-    ],
-    "blocked_users": [],
-}
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS bot_config (
@@ -101,11 +89,15 @@ def init() -> None:
 
 
 def _seed_defaults(conn) -> None:
-    """Insert default config rows only if they don't exist yet."""
+    """
+    Insert the first-run config (from the defaults file, see defaults.py) for
+    keys that don't exist yet. An existing config is never overwritten.
+    """
+    seed = defaults.load()["config"]
     with conn.cursor() as cur:
         cur.executemany(
             "INSERT INTO bot_config (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
-            [(key, json.dumps(value)) for key, value in _DEFAULTS.items()],
+            [(key, json.dumps(value)) for key, value in seed.items()],
         )
 
 

@@ -34,6 +34,9 @@ simple-reddit-trigger-bot/        ← repo root
 │       ├── bot.py                # Comment stream, trigger matching, reply logic
 │       ├── bot_state.py          # Heartbeat shared with the /health endpoint
 │       ├── config.py             # Settings from environment variables
+│       ├── defaults.json         # First-run config and branding (edit this to make your own bot)
+│       ├── defaults.py           # Loads and checks the defaults file
+│       ├── validation.py         # Config rules shared by the Web UI and the defaults file
 │       ├── watcher.py            # BotDataWatcher (hot-reload from Postgres)
 │       ├── db.py                 # All Postgres operations + analytics queries
 │       ├── web_ui.py             # Flask web UI + REST API (served by waitress)
@@ -46,6 +49,7 @@ simple-reddit-trigger-bot/        ← repo root
 │   ├── test_watcher.py           # Hot-reload
 │   ├── test_main.py              # Entry point: credential check, startup order, logging
 │   ├── test_config.py            # Env var parsing, credentials, compose wiring, branding
+│   ├── test_defaults.py          # Defaults file loading, validation, branding from it
 │   ├── test_web_ui.py            # API, auth, validation, size limits, stats, health
 │   ├── test_db.py                # DB helpers without a DB
 │   └── test_db_analytics.py      # DB + analytics integration tests (needs Postgres)
@@ -101,7 +105,7 @@ http://localhost:5000
 
 Log in with `WEB_UI_USERNAME` (default `admin`) and `WEB_UI_PASSWORD`. **If `WEB_UI_PASSWORD` is empty, the UI only listens on `127.0.0.1` inside the container and is not reachable from your browser.** This is deliberate, so the UI is never exposed without a password.
 
-> On first run the bot only watches **r/test**. Change the subreddits in the UI once you're happy with your triggers and responses, and check each subreddit's rules on bots first.
+> On first run the bot only watches **r/test** (set in [`defaults.json`](#-making-your-own-bot)). Change the subreddits in the UI once you're happy with your triggers and responses, and check each subreddit's rules on bots first.
 
 ---
 
@@ -186,6 +190,7 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `WEB_UI_PASSWORD` | ❌ | _(empty)_ | Web UI password. Empty = UI only on `127.0.0.1` |
 | `WEB_UI_HOST` / `WEB_UI_PORT` | ❌ | `0.0.0.0` / `5000` | Web UI bind address |
 | `BRAND_*` | ❌ | — | Web UI branding, see [Branding](#-branding) |
+| `BOT_DEFAULTS_FILE` | ❌ | _(built-in)_ | Path to your own first-run defaults file, see [Making your own bot](#-making-your-own-bot) |
 | `TRIGGER_MATCH` | ❌ | `substring` | `substring`: match anywhere in the text. `word`: whole words only |
 | `REPLY_TO_MENTIONS` | ❌ | `true` | Reply when someone tags the bot (u/YourBot) anywhere on Reddit |
 | `MAX_REPLIES_PER_HOUR` | ❌ | `0` (off) | Max replies in total per rolling hour |
@@ -198,6 +203,42 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `LOG_FILE` | ❌ | _(empty)_ | Also log to this file (stdout is always on) |
 
 All rate limits are off (`0`) by default. Without them, the only brakes are Reddit's own limits on the account. A broad trigger (with substring matching, `the` matches almost every comment) or a burst of mentions can then post many replies quickly, which risks bans from subreddits or the account being flagged as spam. Consider an hourly cap sized above your normal traffic, e.g. `MAX_REPLIES_PER_HOUR=60`.
+
+---
+
+## 🧩 Making Your Own Bot
+
+This repo is a template. The first-run config and the Web UI branding come from [`src/redditbot/defaults.json`](src/redditbot/defaults.json), so a bot built on it usually only needs its own copy of that file:
+
+```json
+{
+  "subreddits":    ["learnpython", "python"],
+  "trigger_words": ["help me", "anyone know"],
+  "responses":     ["Hey! Have you checked the wiki?", "Great question!"],
+  "blocked_users": ["some_other_bot"],
+  "branding":      { "name": "HelperBot", "icon": "🦉", "accent_color": "#1e90ff" }
+}
+```
+
+- `subreddits`, `trigger_words` and `responses` are required, non-empty lists. `blocked_users` and `branding` are optional.
+- The lists follow the same rules as a save in the Web UI (see [Web UI](#-web-ui)). `branding` takes the `BRAND_*` settings without the prefix, in lower case: `name`, `tagline`, `icon`, `logo_url`, `accent_color`.
+- The file is only read into an **empty** database. Once the bot has a config, edit it in the Web UI; changing the file afterwards has no effect on it. Branding is read at every start, and a `BRAND_*` variable overrides the file's value.
+- An invalid file stops the bot at startup with a message naming the file and the problem.
+
+To keep pulling in template updates, start your bot from this repo's history and keep it as a remote:
+
+```bash
+git clone https://github.com/fzanettini/simple-reddit-trigger-bot.git my-bot
+cd my-bot
+git remote rename origin template
+git remote add origin https://github.com/you/my-bot.git
+# edit src/redditbot/defaults.json and README.md, commit, then:
+git push -u origin main
+
+git pull template main   # later: bring in template fixes
+```
+
+Without changing the code, a Docker deployment can also use another file: mount it into the container and set `BOT_DEFAULTS_FILE` to its path (e.g. `./my-defaults.json:/app/my-defaults.json:ro` and `BOT_DEFAULTS_FILE=/app/my-defaults.json`).
 
 ---
 

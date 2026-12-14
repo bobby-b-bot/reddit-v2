@@ -36,6 +36,17 @@ class TestMain:
         parts.db_init.assert_not_called()
         parts.bot_run.assert_not_called()
 
+    def test_exits_when_defaults_file_invalid(self, parts, creds, monkeypatch, tmp_path, caplog):
+        bad = tmp_path / "defaults.json"
+        bad.write_text('{"subreddits": []}', encoding="utf-8")
+        monkeypatch.setenv("BOT_DEFAULTS_FILE", str(bad))
+        with pytest.raises(SystemExit) as exc:
+            entry.main()
+        assert exc.value.code == 1
+        assert str(bad) in caplog.text and "subreddits" in caplog.text
+        parts.db_init.assert_not_called()
+        parts.bot_run.assert_not_called()
+
     def test_startup_order(self, parts, creds):
         entry.main()
         names = [c[0] for c in parts.mock_calls]

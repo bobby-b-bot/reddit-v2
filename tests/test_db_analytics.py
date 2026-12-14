@@ -9,7 +9,7 @@ from datetime import timedelta
 
 import pytest
 
-from redditbot import db
+from redditbot import db, defaults
 
 
 def _insert_reply(conn, comment_id, subreddit="learnpython", trigger="help me",
@@ -29,7 +29,7 @@ def _insert_reply(conn, comment_id, subreddit="learnpython", trigger="help me",
 
 def _seed_config(pool):
     with pool.connection() as conn:
-        for key, val in db._DEFAULTS.items():
+        for key, val in defaults.load()["config"].items():
             conn.execute(
                 "INSERT INTO bot_config (key, value) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                 (key, json.dumps(val)),
@@ -45,8 +45,22 @@ class TestInit:
         db.init()
         try:
             subs, triggers, responses, blocked = db.load_bot_data()
-            assert subs == db._DEFAULTS["subreddits"]
+            assert subs == defaults.load()["config"]["subreddits"]
             assert blocked == []
+        finally:
+            db._pool.close()
+
+    def test_init_seeds_from_custom_defaults_file(self, patched_db_pool, monkeypatch, tmp_path):
+        file = tmp_path / "defaults.json"
+        file.write_text(json.dumps({
+            "subreddits": ["python"], "trigger_words": ["hello there"],
+            "responses": ["Hi!"], "blocked_users": ["spambot"],
+        }), encoding="utf-8")
+        monkeypatch.setenv("BOT_DEFAULTS_FILE", str(file))
+        monkeypatch.setenv("DATABASE_URL", patched_db_pool.conninfo)
+        db.init()
+        try:
+            assert db.load_bot_data() == (["python"], ["hello there"], ["Hi!"], ["spambot"])
         finally:
             db._pool.close()
 
