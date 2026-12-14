@@ -29,7 +29,7 @@ app = Flask(__name__)
 # ─────────────────────────────────────────────
 #  Auth configuration
 # ─────────────────────────────────────────────
-_UI_USERNAME = os.environ.get("WEB_UI_USERNAME", "admin")
+_UI_USERNAME = config.get("WEB_UI_USERNAME", "admin")
 _UI_PASSWORD = os.environ.get("WEB_UI_PASSWORD", "")   # empty = no auth (loopback only)
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}

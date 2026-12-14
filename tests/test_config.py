@@ -1,9 +1,80 @@
-"""Tests for settings helpers: credentials check and Web UI branding."""
+"""Tests for settings helpers: env parsing, credentials check, branding, compose wiring."""
+
+import re
+from pathlib import Path
 
 import pytest
 
 from redditbot import config
 from redditbot.config import BRAND_DEFAULTS, branding
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestGet:
+    def test_unset_uses_default(self, monkeypatch):
+        monkeypatch.delenv("SOME_VAR", raising=False)
+        assert config.get("SOME_VAR", "dflt") == "dflt"
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_uses_default(self, monkeypatch, value):
+        # Docker Compose passes an unset ${VAR} as an empty string
+        monkeypatch.setenv("SOME_VAR", value)
+        assert config.get("SOME_VAR", "dflt") == "dflt"
+
+    def test_value_is_trimmed(self, monkeypatch):
+        monkeypatch.setenv("SOME_VAR", "  x  ")
+        assert config.get("SOME_VAR") == "x"
+
+
+class TestNumbers:
+    def test_empty_uses_default(self, monkeypatch):
+        monkeypatch.setenv("SOME_NUM", "")
+        assert config._int("SOME_NUM", 20) == 20
+        assert config._float("SOME_NUM", 2.5) == 2.5
+
+    def test_parses_value(self, monkeypatch):
+        monkeypatch.setenv("SOME_NUM", " 7 ")
+        assert config._int("SOME_NUM", 20) == 7
+        assert config._float("SOME_NUM", 1.0) == 7.0
+
+    def test_invalid_value_names_the_variable(self, monkeypatch):
+        monkeypatch.setenv("SOME_NUM", "lots")
+        with pytest.raises(ValueError, match="SOME_NUM must be a whole number"):
+            config._int("SOME_NUM", 20)
+
+
+class TestComposeWiring:
+    """docker-compose.yml must pass every variable the app reads into the bot container."""
+
+    # Fixed inside the container (the Dockerfile's port and healthcheck depend on them)
+    NOT_IN_COMPOSE = {"WEB_UI_HOST", "WEB_UI_PORT"}
+
+    def _variables_read_by_app(self) -> set[str]:
+        names = set()
+        for path in (ROOT / "src" / "redditbot").glob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            names |= set(re.findall(r'(?:\bget|_int|_float|environ\.get)\("([A-Z][A-Z0-9_]+)"', source))
+        names |= {f"BRAND_{key.upper()}" for key in BRAND_DEFAULTS}
+        return names - self.NOT_IN_COMPOSE
+
+    def _compose_bot_environment(self) -> set[str]:
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        bot_section = compose.split("\n  bot:\n", 1)[1]
+        return set(re.findall(r"^\s{6}([A-Z][A-Z0-9_]+):", bot_section, re.MULTILINE))
+
+    def test_finds_variables(self):
+        # Guard against the regexes silently matching nothing
+        assert {"REDDIT_CLIENT_ID", "WEB_UI_PASSWORD", "MAX_REPLIES_PER_HOUR", "BRAND_NAME"} \
+            <= self._variables_read_by_app()
+
+    def test_every_variable_is_passed_to_the_container(self):
+        missing = self._variables_read_by_app() - self._compose_bot_environment()
+        assert not missing, f"Add these to the bot's environment in docker-compose.yml: {sorted(missing)}"
+
+    def test_no_env_file_requirement(self):
+        # Deployment tools (Dockhand, Portainer…) often don't provide a .env file
+        assert "env_file" not in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 
 class TestMissingCredentials:
@@ -37,12 +108,17 @@ class TestBranding:
     def test_values_are_trimmed(self):
         assert branding({"BRAND_NAME": "  HelperBot  "})["name"] == "HelperBot"
 
-    @pytest.mark.parametrize("var", ["BRAND_NAME", "BRAND_TAGLINE", "BRAND_ACCENT_COLOR", "BRAND_LOGO_URL"])
-    def test_blank_uses_default(self, var):
-        assert branding({var: "   "}) == BRAND_DEFAULTS
+    @pytest.mark.parametrize("var", [
+        "BRAND_NAME", "BRAND_TAGLINE", "BRAND_ICON", "BRAND_ACCENT_COLOR", "BRAND_LOGO_URL",
+    ])
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_uses_default(self, var, value):
+        # Docker Compose passes an unset ${VAR} as an empty string
+        assert branding({var: value}) == BRAND_DEFAULTS
 
-    def test_empty_icon_hides_it(self):
-        assert branding({"BRAND_ICON": ""})["icon"] == ""
+    @pytest.mark.parametrize("value", ["none", "NONE", " None "])
+    def test_icon_none_hides_it(self, value):
+        assert branding({"BRAND_ICON": value})["icon"] == ""
 
     @pytest.mark.parametrize("color", ["#abc", "#A1B2C3"])
     def test_valid_colors(self, color):

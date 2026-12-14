@@ -84,6 +84,8 @@ WEB_UI_PASSWORD=pick_another_strong_password
 
 With Docker Compose you don't need `DATABASE_URL`: it is built from `POSTGRES_PASSWORD` and points at the bundled Postgres.
 
+> **Deploying with Dockhand, Portainer or a similar tool?** You don't need a `.env` file. Enter the same variables in the tool's environment-variable settings for the stack. `docker-compose.yml` passes each one to the bot, and if a required one is missing, Compose names it when you deploy. Empty values mean "use the default".
+
 ### 3. Start everything
 ```bash
 docker compose up -d
@@ -248,13 +250,13 @@ Tables are created (and migrated) automatically on startup.
 
 ### 🎨 Branding
 
-Put your bot's name and look on the control panel with these optional environment variables. Add them to `.env` for Docker Compose, or pass them with `docker run -e`:
+Put your bot's name and look on the control panel with these optional environment variables. Set them like any other variable (`.env`, your deployment tool's settings, or `docker run -e`):
 
 | Variable | Default | What it changes |
 |---|---|---|
 | `BRAND_NAME` | `Reddit Bot` | Header and browser tab title (max 60 characters) |
 | `BRAND_TAGLINE` | _"Edit subreddits, triggers and responses live…"_ | Line under the header (max 200 characters) |
-| `BRAND_ICON` | 🤖 | Emoji or short text before the name. Set it to empty to hide it |
+| `BRAND_ICON` | 🤖 | Emoji or short text before the name. Set it to `none` to hide it |
 | `BRAND_LOGO_URL` | — | `http(s)://` image shown instead of the icon, also used as the tab icon |
 | `BRAND_ACCENT_COLOR` | `#ff4500` | Header highlight colour, as `#rgb` or `#rrggbb` |
 
