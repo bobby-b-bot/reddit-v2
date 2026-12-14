@@ -294,6 +294,10 @@
     svg.spark { width: 100%; height: 100%; overflow: visible; }
     svg.spark path { fill: none; stroke: #1f6feb; stroke-width: 2; }
     svg.spark .area { fill: #1f6feb22; stroke: none; }
+    svg.spark path.mention { stroke: #e3b341; stroke-dasharray: 6 4; }
+    .spark-legend { display: flex; gap: 1rem; font-size: .75rem; color: #8b949e; margin-top: .5rem; }
+    .spark-legend i { display: inline-block; width: 14px; height: 3px; margin-right: .35rem; vertical-align: middle; background: #1f6feb; }
+    .spark-legend i.mention { background: #e3b341; }
 
     .days-toggle { display: flex; gap: .4rem; margin-bottom: .8rem; }
     .days-btn {
@@ -350,7 +354,7 @@
     <h2>🎯 Trigger Words <span class="badge" id="trig-count">0</span></h2>
     <p class="hint">The bot replies when a comment contains any of these phrases.</p>
     <div class="tag-box" id="trig-box" onclick="focusInput('trig-input')">
-      <input class="tag-input" id="trig-input" placeholder="e.g. help me" />
+      <input class="tag-input" id="trig-input" placeholder="e.g. help me" maxlength="100" />
     </div>
   </div>
 
@@ -387,6 +391,8 @@
   <!-- Overview KPI cards -->
   <div class="stat-grid">
     <div class="stat-card"><div class="val" id="s-total">—</div><div class="lbl">Total Replies</div></div>
+    <div class="stat-card"><div class="val" id="s-keyword">—</div><div class="lbl">🎯 Keyword Replies</div></div>
+    <div class="stat-card"><div class="val" id="s-mention">—</div><div class="lbl">📣 Mention Replies</div></div>
     <div class="stat-card"><div class="val" id="s-subs">—</div><div class="lbl">Subreddits Hit</div></div>
     <div class="stat-card"><div class="val" id="s-authors">—</div><div class="lbl">Unique Authors</div></div>
     <div class="stat-card"><div class="val" id="s-first">—</div><div class="lbl">First Reply</div></div>
@@ -404,12 +410,19 @@
         <button class="days-btn"        onclick="setDays(90,this)">90d</button>
       </div>
       <div class="sparkline-wrap"><svg class="spark" id="spark-svg"></svg></div>
+      <div class="spark-legend"><span><i></i>All replies</span><span><i class="mention"></i>Mentions</span></div>
     </div>
 
     <!-- Top subreddits -->
     <div class="chart-card">
       <h3>📡 Top Subreddits</h3>
       <div class="bar-list" id="bar-subreddits"></div>
+    </div>
+
+    <!-- Keyword vs mention -->
+    <div class="chart-card">
+      <h3>🔀 Replies by Type</h3>
+      <div class="bar-list" id="bar-sources"></div>
     </div>
 
     <!-- Top triggers -->
@@ -630,6 +643,7 @@
         if (data.error) { console.error(data.error); return; }
         renderOverview(data.overview);
         renderBars("bar-subreddits", data.by_subreddit, "subreddit", "replies", "");
+        renderBars("bar-sources",    data.by_source,    "source",    "replies", "green",  s => SOURCE_LABELS[s] || s, true);
         renderBars("bar-triggers",   data.by_trigger,   "trigger",   "hits",    "orange");
         renderBars("bar-hours",      data.by_hour,      "hour",      "replies", "green",  h => h + ":00");
         renderBars("bar-dow",        data.by_dow,       "day",       "replies", "purple");
@@ -640,8 +654,12 @@
       .catch(e => console.error("Stats fetch error:", e));
   }
 
+  const SOURCE_LABELS = { keyword: "🎯 Trigger word", mention: "📣 Tagged (u/…)" };
+
   function renderOverview(o) {
     document.getElementById("s-total").textContent   = o.total_replies   ?? "—";
+    document.getElementById("s-keyword").textContent = o.keyword_replies ?? "—";
+    document.getElementById("s-mention").textContent = o.mention_replies ?? "—";
     document.getElementById("s-subs").textContent    = o.unique_subreddits ?? "—";
     document.getElementById("s-authors").textContent = o.unique_authors   ?? "—";
     document.getElementById("s-first").textContent   = o.first_reply ? fmtDate(o.first_reply) : "—";
@@ -680,10 +698,10 @@
     const max   = Math.max(...vals, 1);
     const xStep = (W - pad * 2) / (rows.length - 1);
 
-    const points = rows.map((r, i) => [
-      pad + i * xStep,
-      H - pad - ((r.replies / max) * (H - pad * 2))
-    ]);
+    const y = v => H - pad - ((v / max) * (H - pad * 2));
+    const points  = rows.map((r, i) => [pad + i * xStep, y(r.replies)]);
+    const mPoints = rows.map((r, i) => [pad + i * xStep, y(r.mention || 0)]);
+    const mentionPath = "M " + mPoints.map(p => p.join(",")).join(" L ");
 
     const linePath  = "M " + points.map(p => p.join(",")).join(" L ");
     const areaPath  = linePath + ` L ${points[points.length-1][0]},${H} L ${points[0][0]},${H} Z`;
@@ -692,9 +710,10 @@
     svg.innerHTML = `
       <path class="area" d="${areaPath}"/>
       <path d="${linePath}"/>
+      <path class="mention" d="${mentionPath}"/>
       ${points.map((p, i) => `
         <circle cx="${p[0]}" cy="${p[1]}" r="3" fill="#58a6ff">
-          <title>${rows[i].day}: ${rows[i].replies} replies</title>
+          <title>${rows[i].day}: ${rows[i].replies} replies (${rows[i].keyword ?? 0} keyword, ${rows[i].mention ?? 0} mention)</title>
         </circle>`).join("")}`;
   }
 

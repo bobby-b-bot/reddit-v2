@@ -13,7 +13,8 @@ Schema (auto-created / migrated on startup):
   ────────────────
   comment_id    TEXT PRIMARY KEY
   submission_id TEXT            -- Reddit fullname of the post (t3_…)
-  subreddit, trigger, author, response TEXT
+  source        TEXT            -- 'keyword' (trigger word) | 'mention' (u/bot tag)
+  subreddit, trigger, author, response TEXT  -- trigger is NULL for mentions
   replied_at    TIMESTAMPTZ DEFAULT now()
 """
 
@@ -29,6 +30,9 @@ log = logging.getLogger(__name__)
 _pool: ConnectionPool | None = None
 
 CONFIG_KEYS = ("subreddits", "trigger_words", "responses", "blocked_users")
+
+# Why the bot replied: a trigger word matched, or someone tagged it.
+SOURCES = ("keyword", "mention")
 
 # Written to the DB on first run only. r/test is a safe sandbox for trying the bot.
 _DEFAULTS = {
@@ -62,6 +66,8 @@ CREATE TABLE IF NOT EXISTS replied_comments (
 
 -- Migrations for databases created by older versions
 ALTER TABLE replied_comments ADD COLUMN IF NOT EXISTS submission_id TEXT;
+-- Rows from before mentions existed were all keyword replies.
+ALTER TABLE replied_comments ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'keyword';
 
 CREATE INDEX IF NOT EXISTS idx_replied_subreddit  ON replied_comments (subreddit);
 CREATE INDEX IF NOT EXISTS idx_replied_at         ON replied_comments (replied_at);
@@ -200,17 +206,23 @@ def save_replied_id(
     author:        str | None = None,
     response:      str | None = None,
     submission_id: str | None = None,
+    source:        str = "keyword",
 ) -> None:
-    """Persist a replied comment with metadata (no-op if already present)."""
+    """Persist a replied comment with metadata (no-op if already present).
+
+    source is 'keyword' (a trigger word matched) or 'mention' (the bot was tagged).
+    """
+    if source not in SOURCES:
+        raise ValueError(f"source must be one of {SOURCES}, got {source!r}")
     with _get_pool().connection() as conn:
         conn.execute(
             """
             INSERT INTO replied_comments
-                (comment_id, subreddit, trigger, author, response, submission_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+                (comment_id, subreddit, trigger, author, response, submission_id, source)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (comment_id) DO NOTHING
             """,
-            (comment_id, subreddit, trigger, author, response, submission_id),
+            (comment_id, subreddit, trigger, author, response, submission_id, source),
         )
 
 
@@ -260,6 +272,8 @@ def stats_overview() -> dict:
         row = conn.execute("""
             SELECT
                 COUNT(*)                  AS total_replies,
+                COUNT(*) FILTER (WHERE source = 'keyword') AS keyword_replies,
+                COUNT(*) FILTER (WHERE source = 'mention') AS mention_replies,
                 COUNT(DISTINCT subreddit) AS unique_subreddits,
                 COUNT(DISTINCT author)    AS unique_authors,
                 MIN(replied_at)           AS first_reply,
@@ -268,6 +282,8 @@ def stats_overview() -> dict:
         """).fetchone()
     return {
         "total_replies":     row["total_replies"],
+        "keyword_replies":   row["keyword_replies"],
+        "mention_replies":   row["mention_replies"],
         "unique_subreddits": row["unique_subreddits"],
         "unique_authors":    row["unique_authors"],
         "first_reply":       row["first_reply"].isoformat() if row["first_reply"] else None,
@@ -330,17 +346,36 @@ def stats_by_day_of_week() -> list[dict]:
     return [{"day": days[d - 1], "replies": data.get(d, 0)} for d in range(1, 8)]
 
 
-def stats_over_time(days: int = 30) -> list[dict]:
-    """Daily reply counts (UTC) for the last N days."""
+def stats_by_source() -> list[dict]:
+    """Replies per source ('keyword' vs 'mention'); both are always listed."""
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT (replied_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS replies
+            SELECT source, COUNT(*) AS replies
+            FROM replied_comments
+            GROUP BY source
+        """).fetchall()
+    data = {r["source"]: r["replies"] for r in rows}
+    return [{"source": s, "replies": data.get(s, 0)} for s in SOURCES]
+
+
+def stats_over_time(days: int = 30) -> list[dict]:
+    """Daily reply counts (UTC) for the last N days, in total and per source."""
+    with _get_pool().connection() as conn:
+        rows = conn.execute("""
+            SELECT (replied_at AT TIME ZONE 'UTC')::date AS day,
+                   COUNT(*) AS replies,
+                   COUNT(*) FILTER (WHERE source = 'keyword') AS keyword,
+                   COUNT(*) FILTER (WHERE source = 'mention') AS mention
             FROM replied_comments
             WHERE replied_at >= now() - make_interval(days => %s::int)
             GROUP BY day
             ORDER BY day
         """, (int(days),)).fetchall()
-    return [{"day": r["day"].isoformat(), "replies": r["replies"]} for r in rows]
+    return [
+        {"day": r["day"].isoformat(), "replies": r["replies"],
+         "keyword": r["keyword"], "mention": r["mention"]}
+        for r in rows
+    ]
 
 
 def stats_top_authors(limit: int = 10) -> list[dict]:

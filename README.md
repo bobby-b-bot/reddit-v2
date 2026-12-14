@@ -1,6 +1,6 @@
 # 🤖 Reddit Trigger Bot
 
-A Python bot that monitors a set of subreddits for trigger words and automatically replies with a random pre-approved message. Configuration is stored in **PostgreSQL** and editable live via a **web UI** — no restarts needed.
+A Python bot that monitors a set of subreddits for trigger words, and replies whenever someone tags it, with a random pre-approved message. Configuration is stored in **PostgreSQL** and editable live via a **web UI** — no restarts needed.
 
 ---
 
@@ -8,15 +8,16 @@ A Python bot that monitors a set of subreddits for trigger words and automatical
 
 | Feature | Detail |
 |---|---|
-| 🎯 Trigger detection | Case-insensitive, whole-word/phrase matching ("help me" won't match "help meat") |
+| 🎯 Trigger detection | Case-insensitive; matches anywhere in the text, or whole words only (`TRIGGER_MATCH`) |
+| 📣 Mentions | Replies when someone tags the bot (u/YourBot) anywhere on Reddit, no trigger word needed |
 | 🎲 Random responses | Picks randomly from your approved reply pool, never the same one twice in a row |
-| 🚦 Rate limits | Hourly cap, per-user cooldown and per-thread limit to keep the bot from spamming |
+| 🚦 Rate limits | Optional hourly cap, per-user cooldown and per-thread limit (all off by default) |
 | 🚫 Blocklist | Never reply to listed users (AutoModerator and the bot itself are always skipped) |
 | 💾 Postgres persistence | All config and reply history stored in a database |
 | 🔄 Hot-reload | Edit config live — the bot picks up changes within `DB_POLL_INTERVAL` seconds (default 10) |
 | 📡 Stream restart | Changing the subreddit list automatically restarts the comment stream |
 | 🌐 Web UI | Browser-based control panel to edit config and view analytics |
-| 📊 Analytics | Stats on subreddits, trigger words, activity by hour/day, top authors |
+| 📊 Analytics | Stats on subreddits, trigger words, keyword vs mention replies, activity by hour/day, top authors |
 | 🐳 Docker | One-command deploy with `docker compose up` |
 | 🔁 Auto-recovery | Bot recovers automatically from network/API errors |
 
@@ -41,11 +42,11 @@ simple-reddit-trigger-bot/        ← repo root
 ├── tests/
 │   ├── conftest.py               # Shared fixtures (DB tests skip without DATABASE_URL)
 │   ├── test_bot.py               # Trigger matching, response selection
-│   ├── test_bot_logic.py         # Reply flow, rate limits, main loop (mocked)
+│   ├── test_bot_logic.py         # Reply flow, mentions, rate limits, main loop (mocked)
 │   ├── test_watcher.py           # Hot-reload
 │   ├── test_main.py              # Entry point: credential check, startup order, logging
-│   ├── test_config.py            # Credentials check, branding validation
-│   ├── test_web_ui.py            # API, auth, validation
+│   ├── test_config.py            # Env var parsing, credentials, compose wiring, branding
+│   ├── test_web_ui.py            # API, auth, validation, size limits, stats, health
 │   ├── test_db.py                # DB helpers without a DB
 │   └── test_db_analytics.py      # DB + analytics integration tests (needs Postgres)
 ├── .github/workflows/ci.yml      # Lint + tests against Postgres
@@ -166,7 +167,7 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | Setting | Description |
 |---|---|
 | `subreddits` | Subreddits to monitor (`r/` prefix optional) |
-| `trigger_words` | Words/phrases that trigger a reply (case-insensitive, whole words only) |
+| `trigger_words` | Words/phrases that trigger a reply (case-insensitive; see [Matching](#-matching-and-mentions)) |
 | `responses` | Pool of approved replies — one is chosen at random |
 | `blocked_users` | Usernames the bot never replies to (`u/` prefix optional) |
 
@@ -185,16 +186,46 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `WEB_UI_PASSWORD` | ❌ | _(empty)_ | Web UI password. Empty = UI only on `127.0.0.1` |
 | `WEB_UI_HOST` / `WEB_UI_PORT` | ❌ | `0.0.0.0` / `5000` | Web UI bind address |
 | `BRAND_*` | ❌ | — | Web UI branding, see [Branding](#-branding) |
-| `MAX_REPLIES_PER_HOUR` | ❌ | `20` | Max replies across all subreddits per rolling hour |
-| `AUTHOR_COOLDOWN_HOURS` | ❌ | `24` | Don't reply to the same user again within this window |
-| `MAX_REPLIES_PER_SUBMISSION` | ❌ | `1` | Max replies in a single post's comment thread |
+| `TRIGGER_MATCH` | ❌ | `substring` | `substring`: match anywhere in the text. `word`: whole words only |
+| `REPLY_TO_MENTIONS` | ❌ | `true` | Reply when someone tags the bot (u/YourBot) anywhere on Reddit |
+| `MAX_REPLIES_PER_HOUR` | ❌ | `0` (off) | Max replies in total per rolling hour |
+| `AUTHOR_COOLDOWN_HOURS` | ❌ | `0` (off) | Don't reply to the same user again within this many hours |
+| `MAX_REPLIES_PER_SUBMISSION` | ❌ | `0` (off) | Max replies in a single post's comment thread |
 | `DB_POLL_INTERVAL` | ❌ | `10` | Seconds between config change checks |
 | `STREAM_IDLE_SLEEP` | ❌ | `5` | Seconds to wait after a poll with no new comments |
 | `STREAM_PAUSE_ON_ERROR` | ❌ | `60` | Seconds to wait after a Reddit/network error |
 | `LOG_LEVEL` | ❌ | `INFO` | Logging level |
 | `LOG_FILE` | ❌ | _(empty)_ | Also log to this file (stdout is always on) |
 
-Set any rate limit to `0` to disable it.
+All rate limits are off (`0`) by default. Without them, the only brakes are Reddit's own limits on the account. A broad trigger (with substring matching, `the` matches almost every comment) or a burst of mentions can then post many replies quickly, which risks bans from subreddits or the account being flagged as spam. Consider an hourly cap sized above your normal traffic, e.g. `MAX_REPLIES_PER_HOUR=60`.
+
+---
+
+## 🎯 Matching and Mentions
+
+**Trigger words** are always case-insensitive. A space in a trigger matches any spacing in the comment, including line breaks. `TRIGGER_MATCH` decides whether a trigger may be part of a longer word:
+
+| Trigger | Comment | `substring` (default) | `word` |
+|---|---|---|---|
+| `bobby` | "Bobbyb" | ✅ | ❌ |
+| `bobbyb` | "BOBBYB!" / "BobbyB's" | ✅ | ✅ |
+| `help` | "that's helpful" | ✅ | ❌ |
+| `bobby b` | "Bobbyb" | ❌ (the space matters) | ❌ |
+
+With `substring`, keep triggers specific: a short trigger like `help` also fires on "helpful" and "helping".
+
+**Mentions:** when someone writes `u/YourBot` in a comment, Reddit sends the bot a "username mention" in its inbox. With `REPLY_TO_MENTIONS=true` the bot replies to those from **any subreddit**, with no trigger word needed. These still apply:
+- the blocklist, plus skipping its own comments and AutoModerator;
+- duplicate protection: a comment that contains a trigger *and* tags the bot gets one reply;
+- the rate limits.
+
+The analytics count keyword replies and mention replies separately (see [Analytics Tab](#-analytics-tab)). Mention replies have no trigger word, so they don't appear under Top Trigger Words.
+
+Things to know about mentions:
+- Reddit only sends a mention notification when a comment tags **3 users or fewer**, and only if the bot account's "username mentions" notifications are on (the default).
+- Only mentions that arrive while the bot is running are answered. Mentions sent while it was stopped are skipped.
+- Tags in post titles or post text aren't sent as mentions. Only comments are.
+- Since mentions can come from any subreddit, check that subreddits where people summon the bot allow bots.
 
 ---
 
@@ -205,7 +236,7 @@ Set any rate limit to `0` to disable it.
 | Before the bot sees it | Either it never appears in the stream, or its text is already `[deleted]` and no trigger matches. |
 | After it matched, before the reply is posted | Reddit rejects the reply. The bot logs a warning, records nothing, and moves on. The comment is not retried. |
 | After the bot replied | Not detected. The reply stays up under a `[deleted]` parent and still counts in analytics and rate limits. |
-| The author deletes their account | The comment's author is empty. The bot still replies, stores the author as empty, and skips the per-user cooldown. |
+| The author deletes their account | The comment's author is empty. The bot still replies, stores the author as empty, and skips the per-user cooldown (if enabled). |
 
 Comments **removed by moderators** may still accept replies, so the bot can reply under a removed comment.
 
@@ -228,7 +259,8 @@ Tables are created (and migrated) automatically on startup.
 | `comment_id` | TEXT PK | Reddit comment ID |
 | `submission_id` | TEXT | Fullname of the post the comment is in (`t3_…`) |
 | `subreddit` | TEXT | Which subreddit the comment was in |
-| `trigger` | TEXT | Which trigger word matched |
+| `source` | TEXT | Why the bot replied: `keyword` (a trigger word matched) or `mention` (it was tagged). Rows from older versions are `keyword` |
+| `trigger` | TEXT | Which trigger word matched (empty for mentions) |
 | `author` | TEXT | Reddit username of the commenter |
 | `response` | TEXT | The reply the bot sent |
 | `replied_at` | TIMESTAMPTZ | When the bot replied |
@@ -242,9 +274,12 @@ Tables are created (and migrated) automatically on startup.
 - **Responses** — each response is a resizable textarea; add/remove freely
 - **Save** — writes to Postgres; the bot hot-reloads within `DB_POLL_INTERVAL` seconds
 
+Saved values are checked before they're stored: subreddit names and usernames must follow Reddit's naming rules, trigger words can be at most 100 characters, responses at most 10,000 (Reddit's comment limit), and each list at most 500 items. A save request larger than 6 MB is rejected.
+
 ### 📊 Analytics Tab
-- **KPI cards** — total replies, unique subreddits, unique authors, first/last reply
-- **Replies over time** — sparkline chart with 7d / 30d / 90d toggle
+- **KPI cards** — total replies, keyword replies, mention replies, unique subreddits, unique authors, first/last reply
+- **Replies over time** — sparkline chart with 7d / 30d / 90d toggle; a dashed line shows the mentions, and hovering a day shows the keyword/mention split
+- **Replies by type** — trigger word vs tagged (u/YourBot)
 - **Top subreddits**, **top trigger words**, **top authors**
 - **Activity by hour** and **by day of week** (UTC)
 
@@ -295,12 +330,15 @@ GET /api/stats?days=30
 
 ```json
 {
-  "overview":     { "total_replies": 42, "unique_subreddits": 3, ... },
+  "overview":     { "total_replies": 42, "keyword_replies": 35, "mention_replies": 7,
+                    "unique_subreddits": 3, ... },
   "by_subreddit": [ { "subreddit": "learnpython", "replies": 20 }, ... ],
+  "by_source":    [ { "source": "keyword", "replies": 35 },
+                    { "source": "mention", "replies": 7 } ],
   "by_trigger":   [ { "trigger": "help me", "hits": 15 }, ... ],
   "by_hour":      [ { "hour": 0, "replies": 2 }, ... ],
   "by_dow":       [ { "day": "Mon", "replies": 8 }, ... ],
-  "over_time":    [ { "day": "2026-09-01", "replies": 5 }, ... ],
+  "over_time":    [ { "day": "2026-09-01", "replies": 5, "keyword": 4, "mention": 1 }, ... ],
   "top_authors":  [ { "author": "some_user", "triggers": 4 }, ... ]
 }
 ```

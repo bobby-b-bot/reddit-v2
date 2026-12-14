@@ -16,6 +16,7 @@ from collections import OrderedDict
 import praw
 import praw.exceptions
 import prawcore
+from praw.models.util import stream_generator
 
 from redditbot import bot_state, config, db
 from redditbot.watcher import BotDataWatcher
@@ -27,11 +28,16 @@ log = logging.getLogger(__name__)
 #  Trigger detection
 # ─────────────────────────────────────────────
 @functools.lru_cache(maxsize=32)
-def _compile_triggers(triggers: tuple[str, ...]) -> tuple[tuple[str, re.Pattern], ...]:
+def _compile_triggers(
+    triggers: tuple[str, ...], whole_words: bool,
+) -> tuple[tuple[str, re.Pattern], ...]:
     """
-    Compile each trigger into a case-insensitive regex that only matches whole
-    words/phrases: "help me" matches "Help me!" but not "help meat" or "helpme".
-    Any run of whitespace in a phrase matches any run of whitespace in the text.
+    Compile each trigger into a case-insensitive regex. Any run of whitespace
+    in a phrase matches any run of whitespace in the text.
+
+    whole_words=False: matches anywhere ("bobby" matches "Bobbyb", "help" matches "helpful")
+    whole_words=True:  matches whole words/phrases only ("help me" matches "Help me!"
+                       but not "help meat" or "helpme")
     """
     compiled = []
     for trigger in triggers:
@@ -39,20 +45,27 @@ def _compile_triggers(triggers: tuple[str, ...]) -> tuple[tuple[str, re.Pattern]
         if not words:
             continue
         body = r"\s+".join(re.escape(w) for w in words)
-        compiled.append((trigger, re.compile(rf"(?<!\w){body}(?!\w)", re.IGNORECASE)))
+        if whole_words:
+            body = rf"(?<!\w){body}(?!\w)"
+        compiled.append((trigger, re.compile(body, re.IGNORECASE)))
     return tuple(compiled)
 
 
-def find_trigger(text: str, triggers: list[str]) -> str | None:
-    """Return the first trigger (in list order) found in *text*, or None."""
-    for trigger, pattern in _compile_triggers(tuple(triggers)):
+def find_trigger(text: str, triggers: list[str], whole_words: bool | None = None) -> str | None:
+    """
+    Return the first trigger (in list order) found in *text*, or None.
+    whole_words defaults to the TRIGGER_MATCH setting.
+    """
+    if whole_words is None:
+        whole_words = config.TRIGGER_MATCH == "word"
+    for trigger, pattern in _compile_triggers(tuple(triggers), whole_words):
         if pattern.search(text):
             return trigger
     return None
 
 
-def contains_trigger(text: str, triggers: list[str]) -> bool:
-    return find_trigger(text, triggers) is not None
+def contains_trigger(text: str, triggers: list[str], whole_words: bool | None = None) -> bool:
+    return find_trigger(text, triggers, whole_words) is not None
 
 
 def pick_response(responses: list[str], previous: str | None = None) -> str:
@@ -81,17 +94,30 @@ def build_reddit() -> praw.Reddit:
     return reddit
 
 
-def build_stream(reddit: praw.Reddit, subreddits: list[str]):
-    """
-    Create a comment stream for the given subreddits.
+# pause_after=-1 makes a stream yield None at the end of every poll, so the main
+# loop can take turns between streams and keep ticking (heartbeat + hot-reload)
+# even on quiet subreddits. PRAW then does no waiting of its own: run() sleeps.
+_PAUSE_EVERY_POLL = -1
 
-    pause_after=0 makes the stream yield None whenever a poll returns no new
-    comments, so the loop keeps ticking (heartbeat + hot-reload) on quiet subs.
-    The caller must sleep on None: PRAW skips its own back-off in that case.
-    """
+
+def build_stream(reddit: praw.Reddit, subreddits: list[str]):
+    """Stream of new comments in the given subreddits."""
     subreddit_str = "+".join(subreddits)
     log.info("📡 Opening stream for: r/%s", subreddit_str)
-    return reddit.subreddit(subreddit_str).stream.comments(skip_existing=True, pause_after=0)
+    return reddit.subreddit(subreddit_str).stream.comments(
+        skip_existing=True, pause_after=_PAUSE_EVERY_POLL,
+    )
+
+
+def build_mention_stream(reddit: praw.Reddit):
+    """
+    Stream of comments that tag the bot (u/<username>) anywhere on Reddit, read
+    from the bot's inbox. Mentions that arrived before startup are skipped.
+    """
+    log.info("📬 Watching the inbox for username mentions")
+    return stream_generator(
+        reddit.inbox.mentions, skip_existing=True, pause_after=_PAUSE_EVERY_POLL,
+    )
 
 
 # ─────────────────────────────────────────────
@@ -131,35 +157,60 @@ class CommentHandler:
             return f"thread limit of {per_thread} replies reached"
         return None
 
-    def handle(self, comment) -> bool:
-        """Process one comment. Returns True if the bot replied."""
-        author = comment.author.name if comment.author else None
+    @property
+    def mention_label(self) -> str:
+        """How a mention is shown in logs, in place of a trigger word."""
+        return f"u/{self.bot_username}"
 
-        if author:
-            author_lower = author.lower()
-            if author_lower == self.bot_username or author_lower in config.IGNORED_AUTHORS:
-                return False
-            if self.watcher.is_blocked(author):
-                log.info("Skipping blocked user u/%s", author)
-                return False
+    def _author_allowed(self, author: str | None) -> bool:
+        if not author:
+            return True  # deleted account
+        author_lower = author.lower()
+        if author_lower == self.bot_username or author_lower in config.IGNORED_AUTHORS:
+            return False
+        if self.watcher.is_blocked(author):
+            log.info("Skipping blocked user u/%s", author)
+            return False
+        return True
+
+    def handle(self, comment) -> bool:
+        """Process a comment from a watched subreddit. Returns True if the bot replied."""
+        author = comment.author.name if comment.author else None
+        if not self._author_allowed(author):
+            return False
 
         trigger = find_trigger(comment.body, self.watcher.trigger_words)
         if trigger is None:
             return False
+        return self._reply(comment, author, trigger, source="keyword")
 
+    def handle_mention(self, comment) -> bool:
+        """Process a comment that tags the bot. No trigger word needed. Returns True if replied."""
+        author = comment.author.name if comment.author else None
+        if not self._author_allowed(author):
+            return False
+        return self._reply(comment, author, None, source="mention")
+
+    def _reply(self, comment, author: str | None, trigger: str | None, source: str) -> bool:
+        """Dedupe, apply rate limits, reply and record. Returns True if the bot replied.
+
+        trigger is the matched word for source "keyword", None for "mention".
+        """
         if comment.id in self._recent or db.has_replied(comment.id):
             return False
+
+        what = self.mention_label if trigger is None else trigger
 
         submission_id = getattr(comment, "link_id", None)
         reason = self._rate_limit_reason(author, submission_id)
         if reason:
-            log.info("Trigger %r in comment %s, not replying: %s", trigger, comment.id, reason)
+            log.info("Trigger %r in comment %s, not replying: %s", what, comment.id, reason)
             return False
 
         response = pick_response(self.watcher.responses, self._last_response)
         log.info(
             "Trigger %r found in comment %s by u/%s in r/%s",
-            trigger, comment.id, author, comment.subreddit,
+            what, comment.id, author, comment.subreddit,
         )
 
         try:
@@ -184,6 +235,7 @@ class CommentHandler:
                 author=author,
                 response=response,
                 submission_id=submission_id,
+                source=source,
             )
         except Exception:
             # The reply is already posted; the in-memory cache still prevents
@@ -196,35 +248,62 @@ class CommentHandler:
 # ─────────────────────────────────────────────
 #  Main loop
 # ─────────────────────────────────────────────
+# Pause between polls while comments keep arriving, to spread requests out
+_BUSY_POLL_SLEEP = 1.0
+
+
+def _drain(stream, handle) -> bool:
+    """
+    Handle items from *stream* until it signals the end of a poll (None).
+    Returns True if there was anything new.
+    """
+    got_any = False
+    for item in stream:
+        bot_state.tick()
+        if item is None:
+            break
+        got_any = True
+        handle(item)
+    return got_any
+
+
+def _poll(reddit: praw.Reddit, watcher: BotDataWatcher, handler: CommentHandler) -> None:
+    """Take turns polling subreddit comments and (optionally) mentions, forever."""
+    active_subreddits = list(watcher.subreddits)
+    comments = build_stream(reddit, active_subreddits)
+    mentions = build_mention_stream(reddit) if config.REPLY_TO_MENTIONS else None
+
+    while True:
+        got_any = _drain(comments, handler.handle)
+        if mentions is not None:
+            got_any = _drain(mentions, handler.handle_mention) or got_any
+
+        if watcher.check_reload() and watcher.subreddits != active_subreddits:
+            log.info(
+                "🔄 Subreddit list changed %s → %s — restarting stream.",
+                active_subreddits, watcher.subreddits,
+            )
+            active_subreddits = list(watcher.subreddits)
+            comments = build_stream(reddit, active_subreddits)
+            continue
+
+        time.sleep(_BUSY_POLL_SLEEP if got_any else config.STREAM_IDLE_SLEEP)
+
+
 def run() -> None:
     reddit = build_reddit()
     watcher = BotDataWatcher()
     handler = CommentHandler(watcher, config.REDDIT_USERNAME)
 
-    log.info("Trigger words: %s", watcher.trigger_words)
+    log.info("Trigger words (%s match): %s", config.TRIGGER_MATCH, watcher.trigger_words)
+    log.info("Replying to u/%s mentions: %s", config.REDDIT_USERNAME,
+             "yes" if config.REPLY_TO_MENTIONS else "no")
     log.info("(Edit config via the Web UI — changes apply without restart)")
 
     try:
         while True:
-            active_subreddits = list(watcher.subreddits)
             try:
-                for comment in build_stream(reddit, active_subreddits):
-                    bot_state.tick()
-
-                    if watcher.check_reload() and watcher.subreddits != active_subreddits:
-                        log.info(
-                            "🔄 Subreddit list changed %s → %s — restarting stream.",
-                            active_subreddits, watcher.subreddits,
-                        )
-                        break  # outer loop rebuilds the stream
-
-                    if comment is None:
-                        # No new comments in this poll. PRAW doesn't back off
-                        # when pause_after triggers, so wait before polling again.
-                        time.sleep(config.STREAM_IDLE_SLEEP)
-                        continue
-
-                    handler.handle(comment)
+                _poll(reddit, watcher, handler)
 
             except prawcore.exceptions.ServerError as e:
                 log.error("Reddit server error: %s — retrying in %ds", e, config.STREAM_PAUSE_ON_ERROR)

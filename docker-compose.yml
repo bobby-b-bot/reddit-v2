@@ -48,6 +48,10 @@ services:
       WEB_UI_USERNAME: ${WEB_UI_USERNAME:-}
       WEB_UI_PASSWORD: ${WEB_UI_PASSWORD:-}
 
+      # Matching: substring (default) or word; reply when tagged (default true)
+      TRIGGER_MATCH:     ${TRIGGER_MATCH:-}
+      REPLY_TO_MENTIONS: ${REPLY_TO_MENTIONS:-}
+
       # Rate limits (0 disables a limit)
       MAX_REPLIES_PER_HOUR:       ${MAX_REPLIES_PER_HOUR:-}
       AUTHOR_COOLDOWN_HOURS:      ${AUTHOR_COOLDOWN_HOURS:-}

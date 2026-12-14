@@ -181,6 +181,33 @@ class TestSaveDataRequests:
         assert data["ok"] is True
         assert "7 seconds" in data["message"]
 
+    def test_oversized_body_returns_413(self, app_client, stub_db):
+        body = b'{"responses": ["' + b"x" * web_ui.MAX_REQUEST_BYTES + b'"]}'
+        resp = app_client.post("/api/data", data=body, content_type="application/json")
+        assert resp.status_code == 413
+        assert "max 6 MB" in resp.get_json()["error"]
+        assert stub_db == {}
+
+    def test_full_size_config_fits(self, app_client, stub_db):
+        """500 responses at the 10,000-character maximum must still be accepted."""
+        payload = {**VALID_PAYLOAD,
+                   "responses": [f"{i:04d}" + "x" * 9_996 for i in range(500)]}
+        assert app_client.post("/api/data", json=payload).status_code == 200
+        assert len(stub_db["responses"]) == 500
+
+    @pytest.mark.usefixtures("password")
+    def test_oversized_body_without_auth_is_401(self, app_client, stub_db):
+        """Auth is checked before the body is read, so strangers get 401, not 413."""
+        body = b"x" * (web_ui.MAX_REQUEST_BYTES + 1)
+        resp = app_client.post("/api/data", data=body, content_type="application/json")
+        assert resp.status_code == 401
+
+    def test_trigger_too_long_returns_422(self, app_client, stub_db):
+        resp = app_client.post("/api/data", json={**VALID_PAYLOAD, "trigger_words": ["x" * 101]})
+        assert resp.status_code == 422
+        assert "100 characters" in resp.get_json()["error"]
+        assert stub_db == {}
+
     def test_db_error_is_generic(self, app_client, monkeypatch):
         monkeypatch.setattr(db, "save_bot_data", _raise(Exception("secret dsn detail")))
         resp = app_client.post("/api/data", json=VALID_PAYLOAD)
@@ -201,7 +228,7 @@ class TestStatsParams:
     @pytest.fixture
     def days_seen(self, monkeypatch):
         seen = []
-        for name in ("stats_overview", "stats_by_subreddit", "stats_by_trigger",
+        for name in ("stats_overview", "stats_by_subreddit", "stats_by_source", "stats_by_trigger",
                      "stats_by_hour", "stats_by_day_of_week", "stats_top_authors"):
             monkeypatch.setattr(db, name, lambda *a, **kw: [])
         monkeypatch.setattr(db, "stats_over_time", lambda days: seen.append(days) or [])
@@ -309,10 +336,16 @@ class TestValidate:
         {"blocked_users": ["  "]},
         {"blocked_users": ["bad name!"]},
         {"responses": ["x" * 10_001]},
+        {"trigger_words": ["x" * 101]},
         {"trigger_words": ["t"] * 501},
     ])
     def test_invalid(self, change):
         assert web_ui._validate({**VALID_PAYLOAD, **change}) is not None
+
+    def test_trigger_length_limit(self):
+        assert web_ui._validate({**VALID_PAYLOAD, "trigger_words": ["x" * 100]}) is None
+        # Surrounding whitespace is stripped before saving, so it doesn't count.
+        assert web_ui._validate({**VALID_PAYLOAD, "trigger_words": ["  " + "x" * 100 + "  "]}) is None
 
     def test_non_dict(self):
         assert web_ui._validate(["a"]) is not None
@@ -345,12 +378,13 @@ class TestWithDatabase:
 
     def test_stats_empty(self, client):
         data = client.get("/api/stats").get_json()
-        assert {"overview", "by_subreddit", "by_trigger", "by_hour",
+        assert {"overview", "by_subreddit", "by_source", "by_trigger", "by_hour",
                 "by_dow", "over_time", "top_authors"} <= data.keys()
         assert data["overview"]["total_replies"] == 0
         assert len(data["by_hour"]) == 24
         assert len(data["by_dow"]) == 7
         assert data["by_subreddit"] == [] and data["top_authors"] == []
+        assert [r["replies"] for r in data["by_source"]] == [0, 0]
 
     def test_stats_reflect_saved_replies(self, client):
         db.save_replied_id("test1", subreddit="python", trigger="help me", author="alice")
@@ -360,3 +394,17 @@ class TestWithDatabase:
         assert data["by_trigger"][0]["trigger"] == "help me"
         assert data["top_authors"][0]["author"] == "alice"
         assert data["over_time"][0]["replies"] == 1
+
+    def test_stats_split_keyword_and_mention(self, client):
+        db.save_replied_id("k1", subreddit="python", trigger="help me", author="alice")
+        db.save_replied_id("m1", subreddit="pics", author="bob", source="mention")
+        data = client.get("/api/stats").get_json()
+        assert data["overview"]["keyword_replies"] == 1
+        assert data["overview"]["mention_replies"] == 1
+        assert data["by_source"] == [
+            {"source": "keyword", "replies": 1},
+            {"source": "mention", "replies": 1},
+        ]
+        assert [r["trigger"] for r in data["by_trigger"]] == ["help me"]
+        assert data["over_time"][0]["keyword"] == 1
+        assert data["over_time"][0]["mention"] == 1

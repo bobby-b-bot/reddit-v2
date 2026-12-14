@@ -5,6 +5,7 @@ The db module is patched with autospec=True so that calls with the wrong
 signature fail here instead of in production.
 """
 
+import itertools
 from unittest.mock import MagicMock, call, patch
 
 import praw.exceptions
@@ -111,10 +112,32 @@ class TestBuildStream:
         bot.build_stream(reddit, ["python", "django", "flask"])
         reddit.subreddit.assert_called_once_with("python+django+flask")
 
-    def test_uses_pause_after_so_quiet_streams_still_tick(self):
+    def test_pauses_after_every_poll(self):
+        """pause_after=-1: the stream yields None after each poll, so the loop can take turns."""
         reddit = MagicMock()
         bot.build_stream(reddit, ["learnpython"])
-        reddit.subreddit().stream.comments.assert_called_once_with(skip_existing=True, pause_after=0)
+        reddit.subreddit().stream.comments.assert_called_once_with(skip_existing=True, pause_after=-1)
+
+
+class TestBuildMentionStream:
+    def test_reads_inbox_mentions(self):
+        reddit = MagicMock()
+        reddit.inbox.mentions.return_value = iter([])
+        with patch.object(bot, "stream_generator") as gen:
+            result = bot.build_mention_stream(reddit)
+        gen.assert_called_once_with(reddit.inbox.mentions, skip_existing=True, pause_after=-1)
+        assert result is gen.return_value
+
+    def test_real_generator_yields_mentions_then_none(self):
+        """The real PRAW stream_generator over a fake inbox: new mentions, then a pause."""
+        reddit = MagicMock()
+        old, new = MagicMock(fullname="t1_old"), MagicMock(fullname="t1_new")
+        polls = [[old], [new, old]]  # newest first, like Reddit listings
+        reddit.inbox.mentions.side_effect = lambda **kw: iter(polls.pop(0))
+        stream = bot.build_mention_stream(reddit)
+        assert next(stream) is None   # first poll: existing mention skipped
+        assert next(stream) is new    # second poll: only the new one
+        assert next(stream) is None
 
 
 # ─────────────────────────────────────────────
@@ -130,7 +153,7 @@ class TestCommentHandler:
         comment.reply.assert_called_once_with("Sure!")
         fake_db.save_replied_id.assert_called_once_with(
             "xyz99", subreddit="python", trigger="help me", author="alice",
-            response="Sure!", submission_id="t3_post1",
+            response="Sure!", submission_id="t3_post1", source="keyword",
         )
 
     def test_no_reply_without_trigger(self, fake_db):
@@ -261,6 +284,24 @@ class TestCommentHandler:
         fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 1}
         assert handler_for().handle(make_comment()) is False
 
+    def test_no_author_cooldown_when_disabled(self, fake_db, monkeypatch):
+        """AUTHOR_COOLDOWN_HOURS=0 (the default): the same user can get a reply every time."""
+        monkeypatch.setattr(config, "AUTHOR_COOLDOWN_HOURS", 0)
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 5}
+        handler = handler_for()
+        for i in range(3):
+            c = make_comment(comment_id=f"c{i}", author_name="alice", link_id=f"t3_post{i}")
+            assert handler.handle(c) is True
+
+    def test_no_thread_limit_when_disabled(self, fake_db, monkeypatch):
+        """MAX_REPLIES_PER_SUBMISSION=0 (the default): any number of replies in one post."""
+        monkeypatch.setattr(config, "MAX_REPLIES_PER_SUBMISSION", 0)
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "in_submission": 5}
+        handler = handler_for()
+        for i in range(3):
+            c = make_comment(comment_id=f"c{i}", author_name=f"user{i}", link_id="t3_same_post")
+            assert handler.handle(c) is True
+
     def test_author_cooldown_ignored_for_deleted_author(self, fake_db):
         fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 1}
         assert handler_for().handle(make_comment(author_name=None)) is True
@@ -279,6 +320,56 @@ class TestCommentHandler:
         monkeypatch.setattr(config, "MAX_REPLIES_PER_SUBMISSION", 0)
         assert handler_for().handle(make_comment()) is True
         fake_db.recent_reply_counts.assert_not_called()
+
+    # ── Matching mode ──
+    def test_substring_mode_matches_inside_words(self, fake_db, monkeypatch):
+        monkeypatch.setattr(config, "TRIGGER_MATCH", "substring")
+        watcher = FakeWatcher(trigger_words=["bobby"])
+        assert handler_for(watcher).handle(make_comment(body="Bobbyb!")) is True
+        assert fake_db.save_replied_id.call_args.kwargs["trigger"] == "bobby"
+
+    def test_word_mode_does_not(self, fake_db, monkeypatch):
+        monkeypatch.setattr(config, "TRIGGER_MATCH", "word")
+        watcher = FakeWatcher(trigger_words=["bobby"])
+        assert handler_for(watcher).handle(make_comment(body="Bobbyb!")) is False
+
+
+@pytest.mark.usefixtures("limits")
+class TestMentions:
+    def test_replies_without_trigger_word(self, fake_db):
+        comment = make_comment(comment_id="m1", body="hey u/my_bot what do you think?",
+                               author_name="alice", subreddit_name="anywhere")
+        assert handler_for(username="My_Bot").handle_mention(comment) is True
+        comment.reply.assert_called_once_with("Sure!")
+        fake_db.save_replied_id.assert_called_once_with(
+            "m1", subreddit="anywhere", trigger=None, author="alice",
+            response="Sure!", submission_id="t3_post1", source="mention",
+        )
+
+    def test_blocked_user_ignored(self, fake_db):
+        watcher = FakeWatcher(blocked_users=["troll"])
+        comment = make_comment(author_name="Troll")
+        assert handler_for(watcher).handle_mention(comment) is False
+        comment.reply.assert_not_called()
+
+    def test_own_mention_ignored(self, fake_db):
+        comment = make_comment(author_name="my_bot")
+        assert handler_for(username="my_bot").handle_mention(comment) is False
+
+    def test_rate_limits_apply(self, fake_db):
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 1}
+        comment = make_comment()
+        assert handler_for().handle_mention(comment) is False
+        comment.reply.assert_not_called()
+
+    def test_tagged_comment_with_trigger_gets_one_reply(self, fake_db):
+        """Seen in a watched subreddit AND in the inbox: reply only once."""
+        handler = handler_for()
+        in_stream = make_comment(comment_id="both", body="help me u/my_bot")
+        in_inbox = make_comment(comment_id="both", body="help me u/my_bot")
+        assert handler.handle(in_stream) is True
+        assert handler.handle_mention(in_inbox) is False
+        in_inbox.reply.assert_not_called()
 
 
 # ─────────────────────────────────────────────
@@ -302,6 +393,7 @@ class TestRunLoop:
         monkeypatch.setattr(config, "REDDIT_USERNAME", "my_bot")
         monkeypatch.setattr(config, "STREAM_PAUSE_ON_ERROR", 7)
         monkeypatch.setattr(config, "STREAM_IDLE_SLEEP", 3)
+        monkeypatch.setattr(config, "REPLY_TO_MENTIONS", False)
         watcher = FakeWatcher()
         with patch.object(bot, "build_reddit"), \
              patch.object(bot, "BotDataWatcher", return_value=watcher), \
@@ -322,7 +414,48 @@ class TestRunLoop:
         assert mock_tick.call_count == 2
         assert mock_sleep.call_args_list == [call(3), call(3)]
 
-    def test_rebuilds_stream_when_subreddits_change(self, env):
+    def test_busy_poll_sleeps_briefly(self, env):
+        _, mock_sleep, _ = env
+        stream = stream_of(make_comment(body="nothing here"), None, KeyboardInterrupt())
+        with patch.object(bot, "build_stream", return_value=stream):
+            bot.run()
+        assert mock_sleep.call_args_list == [call(bot._BUSY_POLL_SLEEP)]
+
+    def test_mention_stream_not_built_when_disabled(self, env):
+        with patch.object(bot, "build_stream", return_value=stream_of(KeyboardInterrupt())), \
+             patch.object(bot, "build_mention_stream") as build_mentions:
+            bot.run()
+        build_mentions.assert_not_called()
+
+    def test_replies_to_mentions(self, env, monkeypatch):
+        monkeypatch.setattr(config, "REPLY_TO_MENTIONS", True)
+        mention = make_comment(comment_id="m1", body="u/my_bot hello")  # no trigger word
+        with patch.object(bot, "build_stream", return_value=itertools.repeat(None)), \
+             patch.object(bot, "build_mention_stream",
+                          return_value=stream_of(mention, None, KeyboardInterrupt())):
+            bot.run()
+        mention.reply.assert_called_once_with("Sure!")
+
+    def test_takes_turns_between_streams(self, env, monkeypatch):
+        """A busy subreddit must not starve the inbox (and vice versa)."""
+        monkeypatch.setattr(config, "REPLY_TO_MENTIONS", True)
+        order = []
+
+        def item(name, body):
+            c = make_comment(comment_id=name, author_name=f"user_{name}", body=body)
+            c.reply.side_effect = lambda _resp: order.append(name)
+            return c
+
+        comments = stream_of(item("c1", "help me"), None, item("c2", "help me"), None,
+                             KeyboardInterrupt())
+        mentions = stream_of(item("m1", "u/my_bot"), None, item("m2", "u/my_bot"), None)
+        with patch.object(bot, "build_stream", return_value=comments), \
+             patch.object(bot, "build_mention_stream", return_value=mentions):
+            bot.run()
+        assert order == ["c1", "m1", "c2", "m2"]
+
+    def test_rebuilds_stream_when_subreddits_change(self, env, monkeypatch):
+        monkeypatch.setattr(config, "REPLY_TO_MENTIONS", True)
         watcher, _, _ = env
         watcher.reload_results = [True]
 
@@ -331,9 +464,11 @@ class TestRunLoop:
             yield None
 
         streams = [first_stream(), stream_of(KeyboardInterrupt())]
-        with patch.object(bot, "build_stream", side_effect=lambda *a: streams.pop(0)) as build:
+        with patch.object(bot, "build_stream", side_effect=lambda *a: streams.pop(0)) as build, \
+             patch.object(bot, "build_mention_stream", return_value=itertools.repeat(None)) as mentions:
             bot.run()
         assert [c.args[1] for c in build.call_args_list] == [["learnpython"], ["python"]]
+        mentions.assert_called_once()  # the inbox stream is kept, not rebuilt
 
     @pytest.mark.parametrize("error", [
         prawcore.exceptions.ServerError(MagicMock()),

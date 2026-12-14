@@ -43,6 +43,27 @@ def _float(name: str, default: float) -> float:
     return _number(name, default, float)
 
 
+_TRUE, _FALSE = {"1", "true", "yes", "on"}, {"0", "false", "no", "off"}
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = get(name).lower()
+    if not raw:
+        return default
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
+def _choice(name: str, default: str, choices: set[str]) -> str:
+    value = get(name, default).lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(sorted(choices))}, got {value!r}")
+    return value
+
+
 # ── Reddit API credentials (required) ──
 REDDIT_CLIENT_ID     = get("REDDIT_CLIENT_ID")
 REDDIT_CLIENT_SECRET = get("REDDIT_CLIENT_SECRET")
@@ -60,9 +81,17 @@ STREAM_IDLE_SLEEP     = _float("STREAM_IDLE_SLEEP", 5)     # seconds to wait aft
 DB_POLL_INTERVAL      = _float("DB_POLL_INTERVAL", 10)     # seconds between config polls
 
 # ── Rate limits (0 disables a limit) ──
-MAX_REPLIES_PER_HOUR       = _int("MAX_REPLIES_PER_HOUR", 20)
-AUTHOR_COOLDOWN_HOURS      = _float("AUTHOR_COOLDOWN_HOURS", 24)
-MAX_REPLIES_PER_SUBMISSION = _int("MAX_REPLIES_PER_SUBMISSION", 1)
+MAX_REPLIES_PER_HOUR       = _int("MAX_REPLIES_PER_HOUR", 0)     # off by default
+AUTHOR_COOLDOWN_HOURS      = _float("AUTHOR_COOLDOWN_HOURS", 0)   # off by default
+MAX_REPLIES_PER_SUBMISSION = _int("MAX_REPLIES_PER_SUBMISSION", 0)   # off by default
+
+# ── Matching ──
+# substring: a trigger matches anywhere in the text ("bobby" matches "Bobbyb")
+# word:      only whole words/phrases ("bobby" does not match "Bobbyb")
+TRIGGER_MATCH = _choice("TRIGGER_MATCH", "substring", {"substring", "word"})
+
+# Reply when someone tags the bot (u/<REDDIT_USERNAME>) anywhere on Reddit
+REPLY_TO_MENTIONS = _bool("REPLY_TO_MENTIONS", True)
 
 # Accounts the bot never replies to, in addition to the blocklist in the DB
 IGNORED_AUTHORS = {"automoderator"}

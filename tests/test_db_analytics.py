@@ -13,15 +13,15 @@ from redditbot import db
 
 def _insert_reply(conn, comment_id, subreddit="learnpython", trigger="help me",
                   author="user1", response="Here to help!",
-                  replied_at=None, submission_id=None):
+                  replied_at=None, submission_id=None, source="keyword"):
     """Insert a replied_comments row directly. replied_at=None means now()."""
     conn.execute(
         """
         INSERT INTO replied_comments
-            (comment_id, subreddit, trigger, author, response, submission_id, replied_at)
-        VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()))
+            (comment_id, subreddit, trigger, author, response, submission_id, source, replied_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()))
         """,
-        (comment_id, subreddit, trigger, author, response, submission_id, replied_at),
+        (comment_id, subreddit, trigger, author, response, submission_id, source, replied_at),
     )
     conn.commit()
 
@@ -60,7 +60,7 @@ class TestInit:
             db._pool.close()
 
     def test_migrates_table_from_older_version(self, db_conn):
-        """A replied_comments table created before submission_id existed gets the column, keeping its rows."""
+        """A replied_comments table from before submission_id/source existed gets the columns, keeping its rows."""
         db_conn.execute("DROP TABLE replied_comments")
         db_conn.execute("""
             CREATE TABLE replied_comments (
@@ -80,9 +80,11 @@ class TestInit:
         db_conn.commit()
 
         row = db_conn.execute(
-            "SELECT comment_id, author, submission_id FROM replied_comments"
+            "SELECT comment_id, author, submission_id, source FROM replied_comments"
         ).fetchone()
-        assert row == {"comment_id": "old1", "author": "alice", "submission_id": None}
+        # Old rows predate mentions, so they were all keyword replies.
+        assert row == {"comment_id": "old1", "author": "alice", "submission_id": None,
+                       "source": "keyword"}
         db.save_replied_id("new1", submission_id="t3_x")
         assert db.recent_reply_counts(None, "t3_x", 24)["in_submission"] == 1
 
@@ -154,6 +156,22 @@ class TestRepliedComments:
     def test_empty_on_fresh_db(self, patched_db_pool):
         assert db.load_replied_ids() == set()
 
+    def test_source_defaults_to_keyword(self, db_conn):
+        db.save_replied_id("k1", trigger="help me")
+        db.save_replied_id("m1", source="mention")
+        rows = db_conn.execute(
+            "SELECT comment_id, trigger, source FROM replied_comments ORDER BY comment_id"
+        ).fetchall()
+        assert rows == [
+            {"comment_id": "k1", "trigger": "help me", "source": "keyword"},
+            {"comment_id": "m1", "trigger": None, "source": "mention"},
+        ]
+
+    def test_rejects_unknown_source(self, patched_db_pool):
+        with pytest.raises(ValueError, match="source must be one of"):
+            db.save_replied_id("x1", source="dm")
+        assert db.load_replied_ids() == set()
+
 
 class TestRecentReplyCounts:
     def test_empty(self, patched_db_pool):
@@ -192,6 +210,8 @@ class TestStatsOverview:
     def test_empty_db(self, db_conn):
         result = db.stats_overview()
         assert result["total_replies"] == 0
+        assert result["keyword_replies"] == 0
+        assert result["mention_replies"] == 0
         assert result["unique_subreddits"] == 0
         assert result["first_reply"] is None
         assert result["last_reply"] is None
@@ -199,9 +219,11 @@ class TestStatsOverview:
     def test_counts_with_data(self, db_conn):
         _insert_reply(db_conn, "c1", subreddit="python", author="alice")
         _insert_reply(db_conn, "c2", subreddit="django", author="bob")
-        _insert_reply(db_conn, "c3", subreddit="python", author="alice")
+        _insert_reply(db_conn, "c3", subreddit="python", author="alice", source="mention")
         result = db.stats_overview()
         assert result["total_replies"] == 3
+        assert result["keyword_replies"] == 2
+        assert result["mention_replies"] == 1
         assert result["unique_subreddits"] == 2
         assert result["unique_authors"] == 2
         assert result["first_reply"] is not None
@@ -246,6 +268,27 @@ class TestStatsByTrigger:
         assert db.stats_by_trigger() == []
 
 
+class TestStatsBySource:
+    def test_empty_lists_both_sources(self, db_conn):
+        assert db.stats_by_source() == [
+            {"source": "keyword", "replies": 0},
+            {"source": "mention", "replies": 0},
+        ]
+
+    def test_counts(self, db_conn):
+        _insert_reply(db_conn, "c1")
+        _insert_reply(db_conn, "c2", trigger=None, source="mention")
+        _insert_reply(db_conn, "c3", trigger=None, source="mention")
+        assert db.stats_by_source() == [
+            {"source": "keyword", "replies": 1},
+            {"source": "mention", "replies": 2},
+        ]
+
+    def test_mentions_stay_out_of_trigger_stats(self, db_conn):
+        _insert_reply(db_conn, "c1", trigger=None, source="mention")
+        assert db.stats_by_trigger() == []
+
+
 class TestStatsByHour:
     def test_always_returns_24_zero_buckets(self, db_conn):
         result = db.stats_by_hour()
@@ -287,6 +330,13 @@ class TestStatsOverTime:
         _insert_reply(db_conn, "c1")
         _insert_reply(db_conn, "c2")
         assert db.stats_over_time(days=30)[0]["replies"] == 2
+
+    def test_splits_by_source(self, db_conn):
+        _insert_reply(db_conn, "c1")
+        _insert_reply(db_conn, "c2")
+        _insert_reply(db_conn, "c3", trigger=None, source="mention")
+        day = db.stats_over_time(days=30)[0]
+        assert (day["replies"], day["keyword"], day["mention"]) == (3, 2, 1)
 
 
 class TestStatsTopAuthors:

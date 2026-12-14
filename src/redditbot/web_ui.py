@@ -68,7 +68,12 @@ def _auth_required(f):
 _SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9_]{2,21}$")
 _USERNAME_RE  = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
 _MAX_RESPONSE_LEN = 10_000  # Reddit's comment length limit
+_MAX_TRIGGER_LEN  = 100
 _MAX_ITEMS = 500
+# Largest accepted request body. 500 responses of 10,000 characters is ~5 MB of
+# JSON (more if non-ASCII is \u-escaped), so 6 MB leaves room for a full config.
+MAX_REQUEST_BYTES = 6 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
 
 
 def _validate(data: dict) -> str | None:
@@ -98,6 +103,9 @@ def _validate(data: dict) -> str | None:
     for name in data.get("blocked_users", []):
         if not _USERNAME_RE.match(name.strip().removeprefix("u/")):
             return f"Invalid username: {name.strip()!r}"
+    for trigger in data["trigger_words"]:
+        if len(trigger.strip()) > _MAX_TRIGGER_LEN:
+            return f"Trigger words must be at most {_MAX_TRIGGER_LEN} characters"
     for resp in data["responses"]:
         if len(resp.strip()) > _MAX_RESPONSE_LEN:
             return f"Responses must be at most {_MAX_RESPONSE_LEN} characters"
@@ -143,6 +151,12 @@ def _branding() -> dict[str, str]:
     if "BRANDING" not in app.config:
         app.config["BRANDING"] = config.branding()
     return app.config["BRANDING"]
+
+
+@app.errorhandler(413)
+def too_large(_err):
+    limit_mb = MAX_REQUEST_BYTES // (1024 * 1024)
+    return jsonify({"error": f"Request too large (max {limit_mb} MB)"}), 413
 
 
 @app.route("/")
@@ -213,6 +227,7 @@ def get_stats():
         return jsonify({
             "overview":     db.stats_overview(),
             "by_subreddit": db.stats_by_subreddit(),
+            "by_source":    db.stats_by_source(),
             "by_trigger":   db.stats_by_trigger(),
             "by_hour":      db.stats_by_hour(),
             "by_dow":       db.stats_by_day_of_week(),

@@ -44,6 +44,31 @@ class TestNumbers:
             config._int("SOME_NUM", 20)
 
 
+class TestBoolAndChoice:
+    @pytest.mark.parametrize("raw, expected", [
+        ("", True), ("true", True), ("YES", True), ("1", True), ("on", True),
+        ("false", False), ("No", False), ("0", False), ("off", False),
+    ])
+    def test_bool(self, monkeypatch, raw, expected):
+        monkeypatch.setenv("SOME_FLAG", raw)
+        assert config._bool("SOME_FLAG", True) is expected
+
+    def test_bool_invalid(self, monkeypatch):
+        monkeypatch.setenv("SOME_FLAG", "maybe")
+        with pytest.raises(ValueError, match="SOME_FLAG must be true or false"):
+            config._bool("SOME_FLAG", True)
+
+    @pytest.mark.parametrize("raw, expected", [("", "substring"), ("WORD", "word"), (" substring ", "substring")])
+    def test_choice(self, monkeypatch, raw, expected):
+        monkeypatch.setenv("SOME_MODE", raw)
+        assert config._choice("SOME_MODE", "substring", {"substring", "word"}) == expected
+
+    def test_choice_invalid(self, monkeypatch):
+        monkeypatch.setenv("SOME_MODE", "fuzzy")
+        with pytest.raises(ValueError, match="SOME_MODE must be one of substring, word"):
+            config._choice("SOME_MODE", "substring", {"substring", "word"})
+
+
 class TestComposeWiring:
     """docker-compose.yml must pass every variable the app reads into the bot container."""
 
@@ -54,7 +79,9 @@ class TestComposeWiring:
         names = set()
         for path in (ROOT / "src" / "redditbot").glob("*.py"):
             source = path.read_text(encoding="utf-8")
-            names |= set(re.findall(r'(?:\bget|_int|_float|environ\.get)\("([A-Z][A-Z0-9_]+)"', source))
+            names |= set(re.findall(
+                r'(?:\bget|_int|_float|_bool|_choice|environ\.get)\("([A-Z][A-Z0-9_]+)"', source,
+            ))
         names |= {f"BRAND_{key.upper()}" for key in BRAND_DEFAULTS}
         return names - self.NOT_IN_COMPOSE
 
@@ -65,8 +92,8 @@ class TestComposeWiring:
 
     def test_finds_variables(self):
         # Guard against the regexes silently matching nothing
-        assert {"REDDIT_CLIENT_ID", "WEB_UI_PASSWORD", "MAX_REPLIES_PER_HOUR", "BRAND_NAME"} \
-            <= self._variables_read_by_app()
+        assert {"REDDIT_CLIENT_ID", "WEB_UI_PASSWORD", "MAX_REPLIES_PER_HOUR", "BRAND_NAME",
+                "TRIGGER_MATCH", "REPLY_TO_MENTIONS"} <= self._variables_read_by_app()
 
     def test_every_variable_is_passed_to_the_container(self):
         missing = self._variables_read_by_app() - self._compose_bot_environment()
