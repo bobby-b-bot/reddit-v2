@@ -106,6 +106,61 @@ class TestBuildReddit:
         mock_reddit.assert_not_called()
 
 
+def _response(status):
+    response = MagicMock()
+    response.status_code = status
+    return response
+
+
+class TestLoginWithRetry:
+    @pytest.fixture
+    def sleeps(self, monkeypatch):
+        monkeypatch.setattr(config, "STREAM_PAUSE_ON_ERROR", 60)
+        monkeypatch.setattr(config, "REDDIT_PASSWORD", "s3cret-pw")
+        with patch.object(bot.time, "sleep") as mock_sleep:
+            yield mock_sleep
+
+    def test_first_attempt_succeeds(self, sleeps):
+        with patch.object(bot, "build_reddit", return_value="reddit") as build:
+            assert bot.login_with_retry() == "reddit"
+        build.assert_called_once()
+        sleeps.assert_not_called()
+
+    def test_wait_doubles_up_to_15_minutes(self, sleeps):
+        failures = [prawcore.exceptions.OAuthException(_response(400), "invalid_grant", None)] * 7
+        with patch.object(bot, "build_reddit", side_effect=[*failures, "reddit"]):
+            assert bot.login_with_retry() == "reddit"
+        assert [c.args[0] for c in sleeps.call_args_list] == [60, 120, 240, 480, 900, 900, 900]
+
+    @pytest.mark.parametrize("error, message", [
+        (prawcore.exceptions.OAuthException(_response(400), "invalid_grant", None),
+         "rejected the username or password"),
+        (prawcore.exceptions.ResponseException(_response(401)), "rejected the app's client ID or secret"),
+        (prawcore.exceptions.ServerError(_response(503)), "unavailable or busy"),
+        (prawcore.exceptions.TooManyRequests(_response(429)), "unavailable or busy"),
+        (prawcore.exceptions.ResponseException(_response(403)), "refused the login"),
+        (prawcore.exceptions.RequestException(Exception("dns"), (), {}), "Could not reach Reddit"),
+    ])
+    def test_explains_failure(self, sleeps, caplog, error, message):
+        with patch.object(bot, "build_reddit", side_effect=[error, "reddit"]):
+            bot.login_with_retry()
+        assert message in caplog.text
+        assert "retrying in 60s" in caplog.text
+        assert "s3cret-pw" not in caplog.text
+
+    def test_credential_failures_name_the_settings(self, sleeps, caplog):
+        error = prawcore.exceptions.ResponseException(_response(401))
+        with patch.object(bot, "build_reddit", side_effect=[error, "reddit"]):
+            bot.login_with_retry()
+        assert "REDDIT_CLIENT_ID" in caplog.text and "two-factor" in caplog.text
+
+    def test_missing_credentials_are_not_retried(self, sleeps):
+        with patch.object(bot, "build_reddit", side_effect=RuntimeError("Missing Reddit credentials")), \
+             pytest.raises(RuntimeError):
+            bot.login_with_retry()
+        sleeps.assert_not_called()
+
+
 class TestBuildStream:
     def test_joins_subreddits_with_plus(self):
         reddit = MagicMock()
@@ -485,4 +540,22 @@ class TestRunLoop:
 
     def test_keyboard_interrupt_while_building_stream_exits_cleanly(self, env):
         with patch.object(bot, "build_stream", side_effect=KeyboardInterrupt):
+            bot.run()  # must not raise
+
+    def test_failed_login_is_retried_not_fatal(self, env):
+        """A bad login must not end the process (Docker would restart it in a tight loop)."""
+        _, mock_sleep, _ = env
+        comment = make_comment()
+        error = prawcore.exceptions.ResponseException(_response(401))
+        with patch.object(bot, "build_reddit", side_effect=[error, error, MagicMock()]), \
+             patch.object(bot, "build_stream", return_value=stream_of(comment, KeyboardInterrupt())):
+            bot.run()
+        assert mock_sleep.call_args_list[:2] == [call(7), call(14)]
+        comment.reply.assert_called_once_with("Sure!")
+
+    def test_keyboard_interrupt_while_waiting_to_log_in_exits_cleanly(self, env):
+        _, mock_sleep, _ = env
+        mock_sleep.side_effect = KeyboardInterrupt
+        error = prawcore.exceptions.ResponseException(_response(401))
+        with patch.object(bot, "build_reddit", side_effect=error):
             bot.run()  # must not raise

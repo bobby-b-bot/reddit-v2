@@ -198,7 +198,7 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `MAX_REPLIES_PER_SUBMISSION` | ❌ | `0` (off) | Max replies in a single post's comment thread |
 | `DB_POLL_INTERVAL` | ❌ | `10` | Seconds between config change checks |
 | `STREAM_IDLE_SLEEP` | ❌ | `5` | Seconds to wait after a poll with no new comments |
-| `STREAM_PAUSE_ON_ERROR` | ❌ | `60` | Seconds to wait after a Reddit/network error |
+| `STREAM_PAUSE_ON_ERROR` | ❌ | `60` | Seconds to wait after a Reddit/network error. Also the first wait after a failed login, which then doubles up to 15 minutes |
 | `LOG_LEVEL` | ❌ | `INFO` | Logging level |
 | `LOG_FILE` | ❌ | _(empty)_ | Also log to this file (stdout is always on) |
 
@@ -408,7 +408,9 @@ The bot logs to **stdout** (visible in `docker compose logs`). Set `LOG_FILE` to
 
 - `INFO` — normal operation (trigger found, reply sent, rate limit hit, config reloaded)
 - `WARNING` — recoverable issues (Reddit API rejected a reply, DB poll failure)
-- `ERROR` — network/server errors (the bot retries automatically)
+- `ERROR` — network/server errors and failed logins (the bot retries automatically)
+
+If the bot can't log in to Reddit, it keeps running and retries, waiting `STREAM_PAUSE_ON_ERROR` seconds at first and doubling the wait up to 15 minutes. The log says whether Reddit rejected the app's client ID and secret or the username and password, and which settings to check. Meanwhile the Web UI stays reachable and `/health` returns `503`, so Docker shows the container as unhealthy. After fixing the credentials, restart the container to retry straight away.
 
 ---
 
