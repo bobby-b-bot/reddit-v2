@@ -94,6 +94,45 @@ def build_reddit() -> praw.Reddit:
     return reddit
 
 
+# Longest wait between login attempts (the wait doubles from STREAM_PAUSE_ON_ERROR)
+_LOGIN_RETRY_MAX = 15 * 60
+
+_CREDENTIALS_HINT = (
+    "check REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USERNAME (without u/) and "
+    "REDDIT_PASSWORD, that the Reddit app is a 'script' app listed under that account, "
+    "and that the account doesn't use two-factor authentication"
+)
+
+
+def _login_failure(err: prawcore.exceptions.PrawcoreException) -> str:
+    """A log message explaining why logging in to Reddit failed."""
+    if isinstance(err, prawcore.exceptions.OAuthException):
+        return f"Reddit rejected the username or password ({err}): {_CREDENTIALS_HINT}"
+    if isinstance(err, prawcore.exceptions.ServerError | prawcore.exceptions.TooManyRequests):
+        return f"Reddit is unavailable or busy ({err})"
+    if isinstance(err, prawcore.exceptions.ResponseException):
+        if err.response.status_code == 401:
+            return f"Reddit rejected the app's client ID or secret ({err}): {_CREDENTIALS_HINT}"
+        return f"Reddit refused the login ({err})"
+    return f"Could not reach Reddit ({err})"
+
+
+def login_with_retry() -> praw.Reddit:
+    """
+    build_reddit(), retried until it works. The wait doubles after each failure,
+    up to _LOGIN_RETRY_MAX, so bad credentials don't hammer Reddit's login, and
+    the process stays up (Web UI reachable) instead of exiting and restarting.
+    """
+    delay = max(config.STREAM_PAUSE_ON_ERROR, 1)
+    while True:
+        try:
+            return build_reddit()
+        except prawcore.exceptions.PrawcoreException as err:
+            log.error("Login failed: %s — retrying in %ds", _login_failure(err), delay)
+        time.sleep(delay)
+        delay = min(delay * 2, _LOGIN_RETRY_MAX)
+
+
 # pause_after=-1 makes a stream yield None at the end of every poll, so the main
 # loop can take turns between streams and keep ticking (heartbeat + hot-reload)
 # even on quiet subreddits. PRAW then does no waiting of its own: run() sleeps.
@@ -291,16 +330,16 @@ def _poll(reddit: praw.Reddit, watcher: BotDataWatcher, handler: CommentHandler)
 
 
 def run() -> None:
-    reddit = build_reddit()
-    watcher = BotDataWatcher()
-    handler = CommentHandler(watcher, config.REDDIT_USERNAME)
-
-    log.info("Trigger words (%s match): %s", config.TRIGGER_MATCH, watcher.trigger_words)
-    log.info("Replying to u/%s mentions: %s", config.REDDIT_USERNAME,
-             "yes" if config.REPLY_TO_MENTIONS else "no")
-    log.info("(Edit config via the Web UI — changes apply without restart)")
-
     try:
+        reddit = login_with_retry()
+        watcher = BotDataWatcher()
+        handler = CommentHandler(watcher, config.REDDIT_USERNAME)
+
+        log.info("Trigger words (%s match): %s", config.TRIGGER_MATCH, watcher.trigger_words)
+        log.info("Replying to u/%s mentions: %s", config.REDDIT_USERNAME,
+                 "yes" if config.REPLY_TO_MENTIONS else "no")
+        log.info("(Edit config via the Web UI — changes apply without restart)")
+
         while True:
             try:
                 _poll(reddit, watcher, handler)
