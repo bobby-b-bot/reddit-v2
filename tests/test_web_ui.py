@@ -393,7 +393,7 @@ class TestWithDatabase:
         assert data["by_subreddit"][0]["subreddit"] == "python"
         assert data["by_trigger"][0]["trigger"] == "help me"
         assert data["top_authors"][0]["author"] == "alice"
-        assert data["over_time"][0]["replies"] == 1
+        assert data["over_time"][-1]["replies"] == 1
 
     def test_stats_split_keyword_and_mention(self, client):
         db.save_replied_id("k1", subreddit="python", trigger="help me", author="alice")
@@ -406,5 +406,5 @@ class TestWithDatabase:
             {"source": "mention", "replies": 1},
         ]
         assert [r["trigger"] for r in data["by_trigger"]] == ["help me"]
-        assert data["over_time"][0]["keyword"] == 1
-        assert data["over_time"][0]["mention"] == 1
+        assert data["over_time"][-1]["keyword"] == 1
+        assert data["over_time"][-1]["mention"] == 1

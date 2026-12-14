@@ -359,18 +359,37 @@ def stats_by_source() -> list[dict]:
 
 
 def stats_over_time(days: int = 30) -> list[dict]:
-    """Daily reply counts (UTC) for the last N days, in total and per source."""
+    """
+    Daily reply counts (UTC) for the last N days (today included), in total and
+    per source. Every day in the window is listed, with zeros for quiet days.
+    """
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT (replied_at AT TIME ZONE 'UTC')::date AS day,
-                   COUNT(*) AS replies,
-                   COUNT(*) FILTER (WHERE source = 'keyword') AS keyword,
-                   COUNT(*) FILTER (WHERE source = 'mention') AS mention
-            FROM replied_comments
-            WHERE replied_at >= now() - make_interval(days => %s::int)
-            GROUP BY day
-            ORDER BY day
-        """, (int(days),)).fetchall()
+            WITH bounds AS (
+                SELECT (now() AT TIME ZONE 'UTC')::date - (%(days)s::int - 1) AS first_day,
+                       (now() AT TIME ZONE 'UTC')::date                      AS last_day
+            ),
+            series AS (
+                SELECT generate_series(first_day, last_day, interval '1 day')::date AS day
+                FROM bounds
+            ),
+            counts AS (
+                SELECT (replied_at AT TIME ZONE 'UTC')::date AS day,
+                       COUNT(*) AS replies,
+                       COUNT(*) FILTER (WHERE source = 'keyword') AS keyword,
+                       COUNT(*) FILTER (WHERE source = 'mention') AS mention
+                FROM replied_comments, bounds
+                WHERE replied_at >= bounds.first_day::timestamp AT TIME ZONE 'UTC'
+                GROUP BY 1
+            )
+            SELECT s.day,
+                   COALESCE(c.replies, 0) AS replies,
+                   COALESCE(c.keyword, 0) AS keyword,
+                   COALESCE(c.mention, 0) AS mention
+            FROM series s
+            LEFT JOIN counts c USING (day)
+            ORDER BY s.day
+        """, {"days": int(days)}).fetchall()
     return [
         {"day": r["day"].isoformat(), "replies": r["replies"],
          "keyword": r["keyword"], "mention": r["mention"]}

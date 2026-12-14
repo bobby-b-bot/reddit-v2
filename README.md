@@ -326,7 +326,7 @@ docker compose down -v               # stop and wipe the database
 GET /api/stats?days=30
 ```
 
-`days` (1–365, default 30) controls the `over_time` window. Returns:
+`days` (1–365, default 30) controls the `over_time` window: one entry per UTC day, oldest first and ending today, with zeros for days without replies. Returns:
 
 ```json
 {

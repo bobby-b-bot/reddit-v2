@@ -5,6 +5,7 @@ service in .github/workflows/ci.yml and are skipped otherwise.
 """
 
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -317,25 +318,53 @@ class TestStatsByDayOfWeek:
         assert monday["replies"] == 2
 
 
-class TestStatsOverTime:
-    def test_empty(self, db_conn):
-        assert db.stats_over_time(days=30) == []
+def _utc_today(conn):
+    return conn.execute("SELECT (now() AT TIME ZONE 'UTC')::date AS d").fetchone()["d"]
 
-    def test_only_includes_recent_data(self, db_conn):
+
+class TestStatsOverTime:
+    def test_empty_db_lists_every_day_as_zero(self, db_conn):
+        rows = db.stats_over_time(days=30)
+        assert len(rows) == 30
+        assert all((r["replies"], r["keyword"], r["mention"]) == (0, 0, 0) for r in rows)
+
+    def test_days_are_consecutive_and_end_today(self, db_conn):
+        today = _utc_today(db_conn)
+        days = [r["day"] for r in db.stats_over_time(days=7)]
+        assert days == [(today - timedelta(days=n)).isoformat() for n in range(6, -1, -1)]
+
+    def test_one_day_of_replies_is_returned(self, db_conn):
+        """Regression: a single day with replies used to leave the chart empty."""
+        _insert_reply(db_conn, "c1")
+        rows = db.stats_over_time(days=7)
+        assert len(rows) == 7
+        assert rows[-1]["replies"] == 1
+        assert sum(r["replies"] for r in rows) == 1
+
+    def test_quiet_days_in_between_are_zero(self, db_conn):
+        today = _utc_today(db_conn)
+        _insert_reply(db_conn, "c1", replied_at=f"{today - timedelta(days=3)} 12:00:00+00")
+        _insert_reply(db_conn, "c2")
+        assert [r["replies"] for r in db.stats_over_time(days=7)] == [0, 0, 0, 1, 0, 0, 1]
+
+    def test_only_includes_data_in_window(self, db_conn):
+        today = _utc_today(db_conn)
         _insert_reply(db_conn, "old", replied_at="2020-01-01 10:00:00+00")
+        # The day before the 7-day window starts: just outside it
+        _insert_reply(db_conn, "edge", replied_at=f"{today - timedelta(days=7)} 23:59:00+00")
         _insert_reply(db_conn, "new")
-        assert len(db.stats_over_time(days=30)) == 1
+        assert sum(r["replies"] for r in db.stats_over_time(days=7)) == 1
 
     def test_groups_by_day(self, db_conn):
         _insert_reply(db_conn, "c1")
         _insert_reply(db_conn, "c2")
-        assert db.stats_over_time(days=30)[0]["replies"] == 2
+        assert db.stats_over_time(days=30)[-1]["replies"] == 2
 
     def test_splits_by_source(self, db_conn):
         _insert_reply(db_conn, "c1")
         _insert_reply(db_conn, "c2")
         _insert_reply(db_conn, "c3", trigger=None, source="mention")
-        day = db.stats_over_time(days=30)[0]
+        day = db.stats_over_time(days=30)[-1]
         assert (day["replies"], day["keyword"], day["mention"]) == (3, 2, 1)
 
 

@@ -689,14 +689,15 @@
   function renderSparkline(rows) {
     const svg = document.getElementById("spark-svg");
     svg.innerHTML = "";
-    if (!rows || rows.length < 2) {
-      svg.innerHTML = "<text x='50%' y='50%' text-anchor='middle' fill='#6e7681' font-size='12'>No data for this period.</text>";
+    // rows has one entry per day in the window, with zeros for quiet days.
+    if (!rows || !rows.some(r => r.replies > 0)) {
+      svg.innerHTML = "<text x='50%' y='50%' text-anchor='middle' fill='#6e7681' font-size='12'>No replies in this period.</text>";
       return;
     }
     const W = 1000, H = 80, pad = 4;
     const vals  = rows.map(r => r.replies);
     const max   = Math.max(...vals, 1);
-    const xStep = (W - pad * 2) / (rows.length - 1);
+    const xStep = (W - pad * 2) / Math.max(rows.length - 1, 1);
 
     const y = v => H - pad - ((v / max) * (H - pad * 2));
     const points  = rows.map((r, i) => [pad + i * xStep, y(r.replies)]);
