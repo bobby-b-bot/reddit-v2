@@ -1,36 +1,38 @@
 """
 db.py — Postgres persistence layer for the Reddit bot.
 
-Schema (auto-created on first run):
+Schema (auto-created / migrated on startup):
 
   bot_config
   ──────────
-  key   TEXT PRIMARY KEY   -- 'subreddits' | 'trigger_words' | 'responses'
-  value JSONB NOT NULL      -- stored as a JSON array of strings
-  updated_at TIMESTAMPTZ   -- set automatically on every write
+  key        TEXT PRIMARY KEY  -- 'subreddits' | 'trigger_words' | 'responses' | 'blocked_users'
+  value      JSONB NOT NULL     -- JSON array of strings
+  updated_at TIMESTAMPTZ        -- set on every write (drives hot-reload)
 
   replied_comments
   ────────────────
-  comment_id TEXT PRIMARY KEY
-  replied_at TIMESTAMPTZ DEFAULT now()
+  comment_id    TEXT PRIMARY KEY
+  submission_id TEXT            -- Reddit fullname of the post (t3_…)
+  subreddit, trigger, author, response TEXT
+  replied_at    TIMESTAMPTZ DEFAULT now()
 """
 
 import json
 import logging
 import os
 
-import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 log = logging.getLogger(__name__)
 
-# ── Connection pool (initialised once via init()) ──
 _pool: ConnectionPool | None = None
 
-# Default config values written to DB on first run
+CONFIG_KEYS = ("subreddits", "trigger_words", "responses", "blocked_users")
+
+# Written to the DB on first run only. r/test is a safe sandbox for trying the bot.
 _DEFAULTS = {
-    "subreddits":    ["learnpython", "Python", "AskReddit"],
+    "subreddits":    ["test"],
     "trigger_words": ["help me", "anyone know", "how do I", "confused about"],
     "responses": [
         "Hey! Sounds like you might need a hand. Check out the wiki — it has tons of great resources!",
@@ -58,9 +60,13 @@ CREATE TABLE IF NOT EXISTS replied_comments (
     replied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Index for fast analytics grouping
-CREATE INDEX IF NOT EXISTS idx_replied_subreddit ON replied_comments (subreddit);
-CREATE INDEX IF NOT EXISTS idx_replied_at        ON replied_comments (replied_at);
+-- Migrations for databases created by older versions
+ALTER TABLE replied_comments ADD COLUMN IF NOT EXISTS submission_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_replied_subreddit  ON replied_comments (subreddit);
+CREATE INDEX IF NOT EXISTS idx_replied_at         ON replied_comments (replied_at);
+CREATE INDEX IF NOT EXISTS idx_replied_author     ON replied_comments (lower(author));
+CREATE INDEX IF NOT EXISTS idx_replied_submission ON replied_comments (submission_id);
 """
 
 
@@ -68,10 +74,7 @@ CREATE INDEX IF NOT EXISTS idx_replied_at        ON replied_comments (replied_at
 #  Init
 # ─────────────────────────────────────────────
 def init() -> None:
-    """
-    Open the connection pool, create tables, and seed defaults.
-    Call once at startup before anything else.
-    """
+    """Open the connection pool, create/migrate tables, and seed defaults."""
     global _pool
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
@@ -82,29 +85,22 @@ def init() -> None:
         )
 
     log.info("Connecting to Postgres…")
-    _pool = ConnectionPool(dsn, min_size=1, max_size=5, kwargs={"row_factory": dict_row})
-    log.info("Postgres connection pool ready.")
+    _pool = ConnectionPool(dsn, min_size=1, max_size=5, kwargs={"row_factory": dict_row}, open=True)
 
     with _pool.connection() as conn:
         conn.execute(_DDL)
-        conn.commit()
         _seed_defaults(conn)
 
-    log.info("Database schema verified.")
+    log.info("Database ready.")
 
 
 def _seed_defaults(conn) -> None:
     """Insert default config rows only if they don't exist yet."""
-    for key, value in _DEFAULTS.items():
-        conn.execute(
-            """
-            INSERT INTO bot_config (key, value)
-            VALUES (%s, %s)
-            ON CONFLICT (key) DO NOTHING
-            """,
-            (key, json.dumps(value)),
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO bot_config (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+            [(key, json.dumps(value)) for key, value in _DEFAULTS.items()],
         )
-    conn.commit()
 
 
 def _get_pool() -> ConnectionPool:
@@ -113,31 +109,33 @@ def _get_pool() -> ConnectionPool:
     return _pool
 
 
+def ping() -> None:
+    """Raise if the database is unreachable."""
+    with _get_pool().connection() as conn:
+        conn.execute("SELECT 1")
+
+
 # ─────────────────────────────────────────────
-#  Bot config (subreddits / triggers / responses)
+#  Bot config
 # ─────────────────────────────────────────────
 def load_bot_data() -> tuple[list[str], list[str], list[str], list[str]]:
     """Return (subreddits, trigger_words, responses, blocked_users) from the DB."""
     with _get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT key, value FROM bot_config WHERE key = ANY(%s)",
-            (["subreddits", "trigger_words", "responses", "blocked_users"],),
+            (list(CONFIG_KEYS),),
         ).fetchall()
 
     data = {row["key"]: row["value"] for row in rows}
-    # These three must be non-empty
     for k in ("subreddits", "trigger_words", "responses"):
-        if k not in data or not data[k]:
+        if not data.get(k):
             raise ValueError(f"Bot config key '{k}' is missing or empty in the database.")
-    # blocked_users is optional — defaults to empty list
-    blocked_users = data.get("blocked_users", [])
+    blocked_users = data.get("blocked_users") or []
 
-    log.info(
-        "Loaded config from DB — %d subreddit(s), %d trigger(s), %d response(s), %d blocked user(s)",
-        len(data["subreddits"]),
-        len(data["trigger_words"]),
-        len(data["responses"]),
-        len(blocked_users),
+    log.debug(
+        "Loaded config — %d subreddit(s), %d trigger(s), %d response(s), %d blocked user(s)",
+        len(data["subreddits"]), len(data["trigger_words"]),
+        len(data["responses"]), len(blocked_users),
     )
     return data["subreddits"], data["trigger_words"], data["responses"], blocked_users
 
@@ -148,34 +146,28 @@ def save_bot_data(
     responses:     list[str],
     blocked_users: list[str] | None = None,
 ) -> None:
-    """Upsert all config keys atomically."""
+    """Upsert all config keys in a single transaction."""
     updates = {
         "subreddits":    subreddits,
         "trigger_words": trigger_words,
         "responses":     responses,
         "blocked_users": blocked_users or [],
     }
-    with _get_pool().connection() as conn:
-        for key, value in updates.items():
-            conn.execute(
-                """
-                INSERT INTO bot_config (key, value, updated_at)
-                VALUES (%s, %s, now())
-                ON CONFLICT (key) DO UPDATE
-                    SET value      = EXCLUDED.value,
-                        updated_at = now()
-                """,
-                (key, json.dumps(value)),
-            )
-        conn.commit()
+    with _get_pool().connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO bot_config (key, value, updated_at)
+            VALUES (%s, %s, now())
+            ON CONFLICT (key) DO UPDATE
+                SET value = EXCLUDED.value, updated_at = now()
+            """,
+            [(key, json.dumps(value)) for key, value in updates.items()],
+        )
     log.info("Bot config saved to DB.")
 
 
 def get_config_updated_at() -> dict[str, float]:
-    """
-    Return a dict of {key: unix_timestamp} for all config rows.
-    Used by DBWatcher to detect changes.
-    """
+    """Return {key: unix_timestamp} for all config rows (used for change detection)."""
     with _get_pool().connection() as conn:
         rows = conn.execute(
             "SELECT key, EXTRACT(EPOCH FROM updated_at) AS ts FROM bot_config"
@@ -190,29 +182,73 @@ def load_replied_ids() -> set[str]:
     """Return the full set of already-replied comment IDs."""
     with _get_pool().connection() as conn:
         rows = conn.execute("SELECT comment_id FROM replied_comments").fetchall()
-    ids = {row["comment_id"] for row in rows}
-    log.info("Loaded %d replied comment ID(s) from DB.", len(ids))
-    return ids
+    return {row["comment_id"] for row in rows}
+
+
+def has_replied(comment_id: str) -> bool:
+    with _get_pool().connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM replied_comments WHERE comment_id = %s", (comment_id,)
+        ).fetchone()
+    return row is not None
 
 
 def save_replied_id(
-    comment_id: str,
-    subreddit:  str | None = None,
-    trigger:    str | None = None,
-    author:     str | None = None,
-    response:   str | None = None,
+    comment_id:    str,
+    subreddit:     str | None = None,
+    trigger:       str | None = None,
+    author:        str | None = None,
+    response:      str | None = None,
+    submission_id: str | None = None,
 ) -> None:
-    """Persist a single comment ID with optional metadata (no-op if already present)."""
+    """Persist a replied comment with metadata (no-op if already present)."""
     with _get_pool().connection() as conn:
         conn.execute(
             """
-            INSERT INTO replied_comments (comment_id, subreddit, trigger, author, response)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO replied_comments
+                (comment_id, subreddit, trigger, author, response, submission_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (comment_id) DO NOTHING
             """,
-            (comment_id, subreddit, trigger, author, response),
+            (comment_id, subreddit, trigger, author, response, submission_id),
         )
-        conn.commit()
+
+
+def recent_reply_counts(
+    author: str | None,
+    submission_id: str | None,
+    author_window_hours: float,
+) -> dict[str, int]:
+    """
+    Counts used for rate limiting:
+      last_hour     — replies in the past hour (all users)
+      author_recent — replies to *author* within author_window_hours
+      in_submission — replies in the thread *submission_id* (all time)
+    """
+    author_secs = float(author_window_hours) * 3600
+    with _get_pool().connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE replied_at > now() - interval '1 hour')
+                    AS last_hour,
+                COUNT(*) FILTER (WHERE lower(author) = lower(%(author)s::text)
+                                   AND replied_at > now() - make_interval(secs => %(author_secs)s::float8))
+                    AS author_recent,
+                COUNT(*) FILTER (WHERE submission_id = %(submission)s::text)
+                    AS in_submission
+            FROM replied_comments
+            WHERE replied_at > now() - make_interval(secs => %(scan_secs)s::float8)
+               OR submission_id = %(submission)s::text
+            """,
+            {
+                "author": author,
+                "submission": submission_id,
+                "author_secs": author_secs,
+                "scan_secs": max(author_secs, 3600.0),
+            },
+        ).fetchone()
+    return {k: int(row[k]) for k in ("last_hour", "author_recent", "in_submission")}
 
 
 # ─────────────────────────────────────────────
@@ -223,19 +259,19 @@ def stats_overview() -> dict:
     with _get_pool().connection() as conn:
         row = conn.execute("""
             SELECT
-                COUNT(*)                                         AS total_replies,
-                COUNT(DISTINCT subreddit)                        AS unique_subreddits,
-                COUNT(DISTINCT author)                           AS unique_authors,
-                MIN(replied_at)                                  AS first_reply,
-                MAX(replied_at)                                  AS last_reply
+                COUNT(*)                  AS total_replies,
+                COUNT(DISTINCT subreddit) AS unique_subreddits,
+                COUNT(DISTINCT author)    AS unique_authors,
+                MIN(replied_at)           AS first_reply,
+                MAX(replied_at)           AS last_reply
             FROM replied_comments
         """).fetchone()
     return {
-        "total_replies":       row["total_replies"],
-        "unique_subreddits":   row["unique_subreddits"],
-        "unique_authors":      row["unique_authors"],
-        "first_reply":         row["first_reply"].isoformat() if row["first_reply"] else None,
-        "last_reply":          row["last_reply"].isoformat()  if row["last_reply"]  else None,
+        "total_replies":     row["total_replies"],
+        "unique_subreddits": row["unique_subreddits"],
+        "unique_authors":    row["unique_authors"],
+        "first_reply":       row["first_reply"].isoformat() if row["first_reply"] else None,
+        "last_reply":        row["last_reply"].isoformat()  if row["last_reply"]  else None,
     }
 
 
@@ -271,42 +307,39 @@ def stats_by_hour() -> list[dict]:
     """Reply count grouped by hour-of-day (0–23, UTC)."""
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT EXTRACT(HOUR FROM replied_at)::int AS hour,
+            SELECT EXTRACT(HOUR FROM replied_at AT TIME ZONE 'UTC')::int AS hour,
                    COUNT(*) AS replies
             FROM replied_comments
             GROUP BY hour
-            ORDER BY hour
         """).fetchall()
-    # Fill in hours with zero replies
     data = {r["hour"]: r["replies"] for r in rows}
     return [{"hour": h, "replies": data.get(h, 0)} for h in range(24)]
 
 
 def stats_by_day_of_week() -> list[dict]:
-    """Reply count grouped by ISO day of week (1=Mon … 7=Sun)."""
+    """Reply count grouped by ISO day of week (1=Mon … 7=Sun, UTC)."""
     days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT EXTRACT(ISODOW FROM replied_at)::int AS dow,
+            SELECT EXTRACT(ISODOW FROM replied_at AT TIME ZONE 'UTC')::int AS dow,
                    COUNT(*) AS replies
             FROM replied_comments
             GROUP BY dow
-            ORDER BY dow
         """).fetchall()
     data = {r["dow"]: r["replies"] for r in rows}
     return [{"day": days[d - 1], "replies": data.get(d, 0)} for d in range(1, 8)]
 
 
 def stats_over_time(days: int = 30) -> list[dict]:
-    """Daily reply counts for the last N days."""
+    """Daily reply counts (UTC) for the last N days."""
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT DATE(replied_at) AS day, COUNT(*) AS replies
+            SELECT (replied_at AT TIME ZONE 'UTC')::date AS day, COUNT(*) AS replies
             FROM replied_comments
-            WHERE replied_at >= now() - (%s || ' days')::INTERVAL
+            WHERE replied_at >= now() - make_interval(days => %s::int)
             GROUP BY day
             ORDER BY day
-        """, (str(days),)).fetchall()
+        """, (int(days),)).fetchall()
     return [{"day": r["day"].isoformat(), "replies": r["replies"]} for r in rows]
 
 

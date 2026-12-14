@@ -10,13 +10,14 @@ import time
 
 _lock = threading.Lock()
 
-# Timestamp (seconds since epoch) of the last time the bot's stream
-# loop processed a comment (including keep-alive None items from PRAW).
+# time.monotonic() of the last stream iteration (a comment, or the None that
+# the stream yields after each empty poll because of pause_after=0).
 # None means the bot hasn't started iterating yet.
 _last_heartbeat: float | None = None
 
 # How long (seconds) without a heartbeat before we consider the bot stalled.
-HEARTBEAT_TIMEOUT = 120  # PRAW streams emit None keep-alives every ~30 s
+# The loop polls every few seconds (STREAM_IDLE_SLEEP), so this leaves a wide margin.
+HEARTBEAT_TIMEOUT = 120
 
 
 def tick() -> None:

@@ -1,16 +1,14 @@
 """
 Reddit Bot — Web UI
 ────────────────────
-A lightweight Flask app that lets you view and edit bot config
-from a browser. Runs in a background thread alongside the bot.
-
-Access at: http://localhost:5000
+A lightweight Flask app to view and edit the bot config and see analytics.
+Served by waitress in a background thread alongside the bot.
 
 Password protection
 ───────────────────
-Set WEB_UI_USERNAME and WEB_UI_PASSWORD in your .env file to enable
-HTTP Basic Auth on every route. If WEB_UI_PASSWORD is not set, the
-UI is open (fine for local dev, not recommended for public servers).
+Set WEB_UI_USERNAME and WEB_UI_PASSWORD to enable HTTP Basic Auth on every
+route except /health. Without a password the UI only listens on 127.0.0.1,
+so it is never exposed unauthenticated.
 """
 
 import functools
@@ -18,10 +16,11 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 
-from flask import Flask, jsonify, render_template, request, Response
+from flask import Flask, Response, jsonify, render_template, request
 
-from redditbot import db, bot_state
+from redditbot import bot_state, config, db
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +30,9 @@ app = Flask(__name__)
 #  Auth configuration
 # ─────────────────────────────────────────────
 _UI_USERNAME = os.environ.get("WEB_UI_USERNAME", "admin")
-_UI_PASSWORD = os.environ.get("WEB_UI_PASSWORD", "")   # empty = no auth
+_UI_PASSWORD = os.environ.get("WEB_UI_PASSWORD", "")   # empty = no auth (loopback only)
+
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 def _check_auth(username: str, password: str) -> bool:
@@ -45,14 +46,13 @@ def _check_auth(username: str, password: str) -> bool:
 
 
 def _auth_required(f):
-    """Decorator that enforces HTTP Basic Auth when WEB_UI_PASSWORD is set."""
+    """Enforce HTTP Basic Auth when WEB_UI_PASSWORD is set."""
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
         if not _UI_PASSWORD:
-            # No password configured — UI is open
             return f(*args, **kwargs)
         auth = request.authorization
-        if not auth or not _check_auth(auth.username, auth.password):
+        if not auth or not _check_auth(auth.username or "", auth.password or ""):
             return Response(
                 "Authentication required.",
                 401,
@@ -65,25 +65,51 @@ def _auth_required(f):
 # ─────────────────────────────────────────────
 #  Validation
 # ─────────────────────────────────────────────
+_SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9_]{2,21}$")
+_USERNAME_RE  = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
+_MAX_RESPONSE_LEN = 10_000  # Reddit's comment length limit
+_MAX_ITEMS = 500
+
+
 def _validate(data: dict) -> str | None:
-    """Return an error message string, or None if valid."""
-    # These three must be present and non-empty
-    for key in ("subreddits", "trigger_words", "responses"):
+    """Return an error message string, or None if valid. Values are checked after stripping."""
+    if not isinstance(data, dict):
+        return "Body must be a JSON object"
+
+    for key in ("subreddits", "trigger_words", "responses", "blocked_users"):
+        required = key != "blocked_users"
         if key not in data:
-            return f"Missing key: '{key}'"
-        if not isinstance(data[key], list):
+            if required:
+                return f"Missing key: '{key}'"
+            continue
+        items = data[key]
+        if not isinstance(items, list):
             return f"'{key}' must be a list"
-        if len(data[key]) == 0:
+        if required and not items:
             return f"'{key}' must not be empty"
-        if not all(isinstance(item, str) and item.strip() for item in data[key]):
+        if len(items) > _MAX_ITEMS:
+            return f"'{key}' has too many items (max {_MAX_ITEMS})"
+        if not all(isinstance(item, str) and item.strip() for item in items):
             return f"All items in '{key}' must be non-empty strings"
-    # blocked_users is optional — but if present must be a list of strings
-    if "blocked_users" in data:
-        if not isinstance(data["blocked_users"], list):
-            return "'blocked_users' must be a list"
-        if not all(isinstance(item, str) and item.strip() for item in data["blocked_users"]):
-            return "All items in 'blocked_users' must be non-empty strings"
+
+    for name in data["subreddits"]:
+        if not _SUBREDDIT_RE.match(name.strip().removeprefix("r/")):
+            return f"Invalid subreddit name: {name.strip()!r}"
+    for name in data.get("blocked_users", []):
+        if not _USERNAME_RE.match(name.strip().removeprefix("u/")):
+            return f"Invalid username: {name.strip()!r}"
+    for resp in data["responses"]:
+        if len(resp.strip()) > _MAX_RESPONSE_LEN:
+            return f"Responses must be at most {_MAX_RESPONSE_LEN} characters"
     return None
+
+
+def _clean(items: list[str], prefix: str = "") -> list[str]:
+    """Strip whitespace and an optional r/ or u/ prefix, dropping duplicates (order kept)."""
+    seen: dict[str, None] = {}
+    for item in items:
+        seen.setdefault(item.strip().removeprefix(prefix), None)
+    return list(seen)
 
 
 # ─────────────────────────────────────────────
@@ -92,37 +118,37 @@ def _validate(data: dict) -> str | None:
 @app.route("/health")
 def health():
     """
-    Unauthenticated readiness/liveness probe used by Docker healthcheck.
-    Checks:
-      1. Database connectivity — can we reach Postgres?
-      2. Bot liveness — has the stream loop ticked recently?
-    Returns 200 if healthy, 503 if any check fails.
+    Unauthenticated liveness probe used by the Docker healthcheck.
+    200 if the DB is reachable and the stream loop ticked recently, else 503.
+    Deliberately reveals no error details.
     """
     checks = {}
-    healthy = True
-
-    # ── 1. Database check ──
     try:
-        db.load_bot_data()
+        db.ping()
         checks["database"] = {"ok": True}
-    except Exception as e:
-        checks["database"] = {"ok": False, "error": str(e)}
-        healthy = False
+    except Exception:
+        log.warning("Health check: database unreachable", exc_info=True)
+        checks["database"] = {"ok": False, "error": "unreachable"}
 
-    # ── 2. Bot stream heartbeat check ──
-    bot = bot_state.status()
-    checks["bot_stream"] = bot
-    if not bot["ok"]:
-        healthy = False
+    checks["bot_stream"] = bot_state.status()
 
-    status_code = 200 if healthy else 503
-    return jsonify({"status": "ok" if healthy else "degraded", "checks": checks}), status_code
+    healthy = all(c["ok"] for c in checks.values())
+    return jsonify({"status": "ok" if healthy else "degraded", "checks": checks}), (
+        200 if healthy else 503
+    )
+
+
+def _branding() -> dict[str, str]:
+    """Branding is read once, on first use (after logging is set up, so warnings show)."""
+    if "BRANDING" not in app.config:
+        app.config["BRANDING"] = config.branding()
+    return app.config["BRANDING"]
 
 
 @app.route("/")
 @_auth_required
 def index():
-    return render_template("index.html")
+    return render_template("index.html", brand=_branding())
 
 
 @app.route("/api/data", methods=["GET"])
@@ -130,45 +156,59 @@ def index():
 def get_data():
     try:
         subreddits, trigger_words, responses, blocked_users = db.load_bot_data()
-        return jsonify({
-            "subreddits":    subreddits,
-            "trigger_words": trigger_words,
-            "responses":     responses,
-            "blocked_users": blocked_users,
-        })
-    except Exception as e:
+    except Exception:
         log.exception("Error loading bot config from DB")
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Could not load config — check the server logs."}), 500
+    return jsonify({
+        "subreddits":    subreddits,
+        "trigger_words": trigger_words,
+        "responses":     responses,
+        "blocked_users": blocked_users,
+    })
 
 
 @app.route("/api/data", methods=["POST"])
 @_auth_required
 def save_data():
+    # Requiring application/json means browsers must send a CORS preflight,
+    # so other sites can't forge this request with the user's cached credentials.
+    if not request.is_json:
+        return jsonify({"error": "Content-Type must be application/json"}), 415
+
+    data = request.get_json(silent=True)
+    if data is None:
+        return jsonify({"error": "Invalid JSON body"}), 400
+
+    error = _validate(data)
+    if error:
+        return jsonify({"error": error}), 422
+
     try:
-        data = request.get_json(force=True)
-        if data is None:
-            return jsonify({"error": "Invalid JSON body"}), 400
-
-        error = _validate(data)
-        if error:
-            return jsonify({"error": error}), 422
-
         db.save_bot_data(
-            subreddits    = [s.strip() for s in data["subreddits"]],
-            trigger_words = [t.strip() for t in data["trigger_words"]],
-            responses     = [r.strip() for r in data["responses"]],
-            blocked_users = [u.strip() for u in data.get("blocked_users", [])],
+            subreddits    = _clean(data["subreddits"], "r/"),
+            trigger_words = _clean(data["trigger_words"]),
+            responses     = _clean(data["responses"]),
+            blocked_users = _clean(data.get("blocked_users", []), "u/"),
         )
-        return jsonify({"ok": True, "message": "Saved to Postgres! Bot will pick up changes within 10 seconds."})
-
-    except Exception as e:
+    except Exception:
         log.exception("Error saving bot config to DB")
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Could not save config — check the server logs."}), 500
+
+    return jsonify({
+        "ok": True,
+        "message": f"Saved! The bot will pick up changes within {config.DB_POLL_INTERVAL:g} seconds.",
+    })
 
 
 @app.route("/api/stats")
 @_auth_required
 def get_stats():
+    try:
+        days = int(request.args.get("days", 30))
+    except ValueError:
+        return jsonify({"error": "'days' must be an integer"}), 400
+    days = max(1, min(days, 365))
+
     try:
         return jsonify({
             "overview":     db.stats_overview(),
@@ -176,14 +216,33 @@ def get_stats():
             "by_trigger":   db.stats_by_trigger(),
             "by_hour":      db.stats_by_hour(),
             "by_dow":       db.stats_by_day_of_week(),
-            "over_time":    db.stats_over_time(int(request.args.get("days", 30))),
+            "over_time":    db.stats_over_time(days),
             "top_authors":  db.stats_top_authors(),
         })
-    except Exception as e:
+    except Exception:
         log.exception("Error fetching stats")
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Could not load stats — check the server logs."}), 500
 
 
-def start(host: str = "0.0.0.0", port: int = 5000, debug: bool = False) -> None:
-    """Start the Flask dev server (call from a thread)."""
-    app.run(host=host, port=port, debug=debug, use_reloader=False)
+# ─────────────────────────────────────────────
+#  Server
+# ─────────────────────────────────────────────
+def resolve_host(host: str) -> str:
+    """Never expose the UI beyond localhost without a password."""
+    if not _UI_PASSWORD and host not in _LOOPBACK:
+        log.warning(
+            "WEB_UI_PASSWORD is not set — the Web UI will only listen on 127.0.0.1. "
+            "Set a password to make it reachable from other machines."
+        )
+        return "127.0.0.1"
+    return host
+
+
+def start(host: str = config.WEB_UI_HOST, port: int = config.WEB_UI_PORT) -> None:
+    """Serve the UI with waitress (blocking — call from a thread)."""
+    from waitress import serve
+
+    host = resolve_host(host)
+    brand = _branding()  # validate now so warnings appear at startup
+    log.info("🌐 Web UI (%s) listening on http://%s:%d", brand["name"], host, port)
+    serve(app, host=host, port=port, threads=4)

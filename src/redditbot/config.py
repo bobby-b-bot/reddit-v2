@@ -1,93 +1,105 @@
-# ─────────────────────────────────────────────
-#  Reddit Bot — Configuration
-# ─────────────────────────────────────────────
+"""
+Static settings, read once from the environment (and .env if present).
+
+Bot behaviour that is edited at runtime (subreddits, triggers, responses,
+blocked users) lives in Postgres instead — see redditbot.watcher.
+"""
+
 import logging
 import os
-import time
+import re
+from collections.abc import Mapping
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-log = logging.getLogger(__name__)
 
-# ── Reddit API credentials (set these in .env) ──
-REDDIT_CLIENT_ID     = os.getenv("REDDIT_CLIENT_ID", "YOUR_CLIENT_ID")
-REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "YOUR_CLIENT_SECRET")
-REDDIT_USERNAME      = os.getenv("REDDIT_USERNAME", "YOUR_BOT_USERNAME")
-REDDIT_PASSWORD      = os.getenv("REDDIT_PASSWORD", "YOUR_BOT_PASSWORD")
-REDDIT_USER_AGENT    = os.getenv("REDDIT_USER_AGENT", "python:reddit-trigger-bot:v1.0 (by /u/YOUR_BOT_USERNAME)")
+def _int(name: str, default: int) -> int:
+    return int(os.getenv(name, str(default)))
+
+
+def _float(name: str, default: float) -> float:
+    return float(os.getenv(name, str(default)))
+
+
+# ── Reddit API credentials (required) ──
+REDDIT_CLIENT_ID     = os.getenv("REDDIT_CLIENT_ID", "")
+REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")
+REDDIT_USERNAME      = os.getenv("REDDIT_USERNAME", "")
+REDDIT_PASSWORD      = os.getenv("REDDIT_PASSWORD", "")
+REDDIT_USER_AGENT    = os.getenv("REDDIT_USER_AGENT") or (
+    f"python:reddit-trigger-bot:v1.0 (by /u/{REDDIT_USERNAME or 'unknown'})"
+)
+
+_REQUIRED = ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USERNAME", "REDDIT_PASSWORD")
 
 # ── Behaviour ──
-STREAM_PAUSE_ON_ERROR = 60   # seconds to wait after an API error
+STREAM_PAUSE_ON_ERROR = _int("STREAM_PAUSE_ON_ERROR", 60)  # seconds to wait after an API error
+STREAM_IDLE_SLEEP     = _float("STREAM_IDLE_SLEEP", 5)     # seconds to wait after an empty poll
+DB_POLL_INTERVAL      = _float("DB_POLL_INTERVAL", 10)     # seconds between config polls
 
-# ── How often (in seconds) the DBWatcher polls Postgres for config changes ──
-DB_POLL_INTERVAL = float(os.getenv("DB_POLL_INTERVAL", "10"))
+# ── Rate limits (0 disables a limit) ──
+MAX_REPLIES_PER_HOUR       = _int("MAX_REPLIES_PER_HOUR", 20)
+AUTHOR_COOLDOWN_HOURS      = _float("AUTHOR_COOLDOWN_HOURS", 24)
+MAX_REPLIES_PER_SUBMISSION = _int("MAX_REPLIES_PER_SUBMISSION", 1)
+
+# Accounts the bot never replies to, in addition to the blocklist in the DB
+IGNORED_AUTHORS = {"automoderator"}
+
+# ── Web UI ──
+WEB_UI_PORT = _int("WEB_UI_PORT", 5000)
+WEB_UI_HOST = os.getenv("WEB_UI_HOST", "0.0.0.0")
+
+# ── Logging ──
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+LOG_FILE  = os.getenv("LOG_FILE", "")  # empty = log to stdout only
 
 
-# ─────────────────────────────────────────────
-#  Hot-reload watcher (Postgres-backed)
-# ─────────────────────────────────────────────
-class BotDataWatcher:
+# ── Web UI branding (all optional) ──
+BRAND_DEFAULTS = {
+    "name":         "Reddit Bot",
+    "tagline":      "Edit subreddits, triggers and responses live — the bot picks up changes within seconds.",
+    "icon":         "🤖",
+    "logo_url":     "",
+    "accent_color": "#ff4500",
+}
+_BRAND_MAX_LEN = {"name": 60, "tagline": 200, "icon": 16, "logo_url": 2048}
+_HEX_COLOR_RE  = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_LOGO_URL_RE   = re.compile(r"^https?://\S+$", re.IGNORECASE)
+
+
+def branding(env: Mapping[str, str] = os.environ) -> dict[str, str]:
     """
-    Polls the bot_config table in Postgres every DB_POLL_INTERVAL seconds.
-    When any row's updated_at changes, reloads all three config lists.
-
-    Usage:
-        watcher = BotDataWatcher()
-        ...
-        watcher.check_reload()   # call this in your main loop
-        triggers   = watcher.trigger_words
-        responses  = watcher.responses
-        subreddits = watcher.subreddits
+    Web UI branding from BRAND_* variables. Invalid values are logged and
+    replaced by the default, so a typo never breaks or injects into the page.
     """
+    log = logging.getLogger(__name__)
+    result = dict(BRAND_DEFAULTS)
+    for key in BRAND_DEFAULTS:
+        var = f"BRAND_{key.upper()}"
+        if var not in env:
+            continue
+        value = env[var].strip()
 
-    def __init__(self) -> None:
-        self.subreddits:    list[str] = []
-        self.trigger_words: list[str] = []
-        self.responses:     list[str] = []
-        self.blocked_users: list[str] = []
-        self._last_timestamps: dict[str, float] = {}
-        self._last_poll: float = 0.0
-        # Load immediately on startup
-        self._reload()
+        if key == "icon" and value == "":
+            result[key] = ""  # explicitly hide the icon
+            continue
+        if value == "":
+            continue
+        if key in _BRAND_MAX_LEN and len(value) > _BRAND_MAX_LEN[key]:
+            log.warning("%s is longer than %d characters — using the default.", var, _BRAND_MAX_LEN[key])
+            continue
+        if key == "accent_color" and not _HEX_COLOR_RE.match(value):
+            log.warning("%s=%r is not a hex colour like #ff4500 — using the default.", var, value)
+            continue
+        if key == "logo_url" and not _LOGO_URL_RE.match(value):
+            log.warning("%s must be an http(s):// URL — ignoring it.", var)
+            continue
+        result[key] = value
+    return result
 
-    def check_reload(self) -> bool:
-        """
-        If DB_POLL_INTERVAL has elapsed, query updated_at timestamps.
-        Reload and return True if anything changed; otherwise return False.
-        """
-        now = time.monotonic()
-        if now - self._last_poll < DB_POLL_INTERVAL:
-            return False
-        self._last_poll = now
 
-        try:
-            from redditbot import db
-            current = db.get_config_updated_at()
-        except Exception as e:
-            log.warning("DB poll failed (%s) — keeping previous config.", e)
-            return False
-
-        if current != self._last_timestamps:
-            self._reload()
-            return True
-        return False
-
-    def _reload(self) -> None:
-        """Query Postgres and refresh in-memory config."""
-        try:
-            from redditbot import db
-            subreddits, trigger_words, responses, blocked_users = db.load_bot_data()
-            self.subreddits    = subreddits
-            self.trigger_words = trigger_words
-            self.responses     = responses
-            self.blocked_users = blocked_users
-            self._last_timestamps = db.get_config_updated_at()
-            self._last_poll = time.monotonic()
-            log.info("🔄 Bot config reloaded from Postgres.")
-        except Exception as e:
-            if self.subreddits:
-                log.warning("Failed to reload config from DB (%s) — keeping previous data.", e)
-            else:
-                raise
+def missing_credentials() -> list[str]:
+    """Names of required Reddit credential variables that are not set."""
+    return [name for name in _REQUIRED if not globals()[name]]

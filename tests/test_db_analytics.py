@@ -1,46 +1,93 @@
 """
-Integration tests for DB analytics queries.
-Requires a real Postgres instance (DATABASE_URL env var).
-These run automatically in CI via the Postgres service in ci.yml.
+Integration tests for the DB layer and analytics queries.
+Require a real Postgres (DATABASE_URL); they run in CI via the Postgres
+service in .github/workflows/ci.yml and are skipped otherwise.
 """
 
+import json
+
 import pytest
+
 from redditbot import db
 
 
 def _insert_reply(conn, comment_id, subreddit="learnpython", trigger="help me",
                   author="user1", response="Here to help!",
-                  replied_at="2026-09-01 10:30:00+00"):
-    """Helper to insert a replied_comment row directly."""
-    if replied_at == "now()":
-        conn.execute(
-            """
-            INSERT INTO replied_comments (comment_id, subreddit, trigger, author, response)
-            VALUES (%s, %s, %s, %s, %s)
-            """,
-            (comment_id, subreddit, trigger, author, response),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT INTO replied_comments (comment_id, subreddit, trigger, author, response, replied_at)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (comment_id, subreddit, trigger, author, response, replied_at),
-        )
+                  replied_at=None, submission_id=None):
+    """Insert a replied_comments row directly. replied_at=None means now()."""
+    conn.execute(
+        """
+        INSERT INTO replied_comments
+            (comment_id, subreddit, trigger, author, response, submission_id, replied_at)
+        VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()))
+        """,
+        (comment_id, subreddit, trigger, author, response, submission_id, replied_at),
+    )
     conn.commit()
 
 
 def _seed_config(pool):
-    """Helper to seed bot_config with defaults."""
-    import json
     with pool.connection() as conn:
         for key, val in db._DEFAULTS.items():
             conn.execute(
                 "INSERT INTO bot_config (key, value) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                 (key, json.dumps(val)),
             )
-        conn.commit()
+
+
+# ─────────────────────────────────────────────
+#  Init / ping
+# ─────────────────────────────────────────────
+class TestInit:
+    def test_init_creates_schema_and_seeds(self, patched_db_pool, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", patched_db_pool.conninfo)
+        db.init()
+        try:
+            subs, triggers, responses, blocked = db.load_bot_data()
+            assert subs == db._DEFAULTS["subreddits"]
+            assert blocked == []
+        finally:
+            db._pool.close()
+
+    def test_init_keeps_existing_config(self, patched_db_pool, monkeypatch):
+        _seed_config(patched_db_pool)
+        db.save_bot_data(["custom"], ["t"], ["r"])
+        monkeypatch.setenv("DATABASE_URL", patched_db_pool.conninfo)
+        db.init()
+        try:
+            assert db.load_bot_data()[0] == ["custom"]
+        finally:
+            db._pool.close()
+
+    def test_migrates_table_from_older_version(self, db_conn):
+        """A replied_comments table created before submission_id existed gets the column, keeping its rows."""
+        db_conn.execute("DROP TABLE replied_comments")
+        db_conn.execute("""
+            CREATE TABLE replied_comments (
+                comment_id  TEXT        PRIMARY KEY,
+                subreddit   TEXT,
+                trigger     TEXT,
+                author      TEXT,
+                response    TEXT,
+                replied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """)
+        db_conn.execute("INSERT INTO replied_comments (comment_id, author) VALUES ('old1', 'alice')")
+        db_conn.commit()
+
+        db_conn.execute(db._DDL)
+        db_conn.execute(db._DDL)  # running it again must be harmless
+        db_conn.commit()
+
+        row = db_conn.execute(
+            "SELECT comment_id, author, submission_id FROM replied_comments"
+        ).fetchone()
+        assert row == {"comment_id": "old1", "author": "alice", "submission_id": None}
+        db.save_replied_id("new1", submission_id="t3_x")
+        assert db.recent_reply_counts(None, "t3_x", 24)["in_submission"] == 1
+
+    def test_ping(self, patched_db_pool):
+        db.ping()  # does not raise
 
 
 # ─────────────────────────────────────────────
@@ -49,94 +96,107 @@ def _seed_config(pool):
 class TestLoadSaveBotData:
     def test_load_defaults_after_seed(self, patched_db_pool):
         _seed_config(patched_db_pool)
-        subs, triggers, responses = db.load_bot_data()
-        assert isinstance(subs, list) and len(subs) > 0
-        assert isinstance(triggers, list) and len(triggers) > 0
-        assert isinstance(responses, list) and len(responses) > 0
+        subs, triggers, responses, blocked = db.load_bot_data()
+        assert subs and triggers and responses
+        assert blocked == []
+
+    def test_missing_config_raises(self, patched_db_pool):
+        with pytest.raises(ValueError, match="missing or empty"):
+            db.load_bot_data()
 
     def test_save_and_reload(self, patched_db_pool):
-        _seed_config(patched_db_pool)
         db.save_bot_data(
             subreddits=["python", "django"],
             trigger_words=["how do I"],
             responses=["Great question!"],
-        )
-        subs, triggers, responses = db.load_bot_data()
-        assert subs == ["python", "django"]
-        assert triggers == ["how do I"]
-        assert responses == ["Great question!"]
-
-    def test_save_overwrites_existing(self, patched_db_pool):
-        _seed_config(patched_db_pool)
-        db.save_bot_data(["r1"], ["t1"], ["resp1"])
-        db.save_bot_data(["r2"], ["t2"], ["resp2"])
-        subs, triggers, responses = db.load_bot_data()
-        assert subs == ["r2"]
-        assert triggers == ["t2"]
-        assert responses == ["resp2"]
-
-    def test_raises_when_pool_not_init(self, monkeypatch):
-        monkeypatch.setattr(db, "_pool", None)
-        with pytest.raises(RuntimeError, match="not initialised"):
-            db.load_bot_data()
-
-    def test_save_and_reload_with_blocked_users(self, patched_db_pool):
-        _seed_config(patched_db_pool)
-        db.save_bot_data(
-            subreddits=["python"],
-            trigger_words=["help me"],
-            responses=["Sure!"],
             blocked_users=["spambot", "troll99"],
         )
-        _, _, _, blocked = db.load_bot_data()
-        assert blocked == ["spambot", "troll99"]
+        assert db.load_bot_data() == (
+            ["python", "django"], ["how do I"], ["Great question!"], ["spambot", "troll99"],
+        )
 
-    def test_blocked_users_defaults_to_empty(self, patched_db_pool):
-        _seed_config(patched_db_pool)
-        _, _, _, blocked = db.load_bot_data()
-        assert blocked == []
+    def test_save_overwrites_existing(self, patched_db_pool):
+        db.save_bot_data(["r1"], ["t1"], ["resp1"], ["b1"])
+        db.save_bot_data(["r2"], ["t2"], ["resp2"])
+        assert db.load_bot_data() == (["r2"], ["t2"], ["resp2"], [])
 
-    def test_save_with_none_blocked_users_stores_empty(self, patched_db_pool):
+    def test_save_bumps_all_timestamps_together(self, patched_db_pool):
+        db.save_bot_data(["r1"], ["t1"], ["resp1"])
+        before = db.get_config_updated_at()
+        db.save_bot_data(["r2"], ["t2"], ["resp2"])
+        after = db.get_config_updated_at()
+        assert set(after) == set(db.CONFIG_KEYS)
+        assert len(set(after.values())) == 1  # one transaction → one now()
+        assert all(after[k] > before[k] for k in after)
+
+    def test_get_config_updated_at_returns_floats(self, patched_db_pool):
         _seed_config(patched_db_pool)
-        db.save_bot_data(["python"], ["help"], ["Sure!"], blocked_users=None)
-        _, _, _, blocked = db.load_bot_data()
-        assert blocked == []
+        result = db.get_config_updated_at()
+        assert all(isinstance(result[k], float) for k in ("subreddits", "trigger_words", "responses"))
 
 
 # ─────────────────────────────────────────────
 #  Replied comments
 # ─────────────────────────────────────────────
 class TestRepliedComments:
-    def test_save_and_load(self, db_conn, patched_db_pool):
+    def test_save_and_load(self, patched_db_pool):
         db.save_replied_id("abc123", subreddit="python", trigger="help me",
-                           author="alice", response="Here!")
-        ids = db.load_replied_ids()
-        assert "abc123" in ids
+                           author="alice", response="Here!", submission_id="t3_x")
+        assert db.load_replied_ids() == {"abc123"}
+        assert db.has_replied("abc123") is True
+        assert db.has_replied("other") is False
 
-    def test_idempotent_insert(self, db_conn, patched_db_pool):
+    def test_idempotent_insert(self, patched_db_pool):
         db.save_replied_id("dup1")
-        db.save_replied_id("dup1")  # should not raise
-        ids = db.load_replied_ids()
-        assert ids.count("dup1") if isinstance(ids, list) else "dup1" in ids
+        db.save_replied_id("dup1")  # must not raise
+        assert db.load_replied_ids() == {"dup1"}
 
     def test_empty_on_fresh_db(self, patched_db_pool):
-        ids = db.load_replied_ids()
-        assert isinstance(ids, set)
-        assert len(ids) == 0
+        assert db.load_replied_ids() == set()
+
+
+class TestRecentReplyCounts:
+    def test_empty(self, patched_db_pool):
+        assert db.recent_reply_counts("alice", "t3_a", 24) == {
+            "last_hour": 0, "author_recent": 0, "in_submission": 0,
+        }
+
+    def test_counts(self, db_conn):
+        _insert_reply(db_conn, "c1", author="Alice", submission_id="t3_a")
+        _insert_reply(db_conn, "c2", author="bob", submission_id="t3_a")
+        _insert_reply(db_conn, "c3", author="bob", submission_id="t3_b",
+                      replied_at="2020-01-01 00:00:00+00")
+        counts = db.recent_reply_counts("alice", "t3_a", 24)
+        assert counts == {"last_hour": 2, "author_recent": 1, "in_submission": 2}
+
+    def test_old_thread_replies_still_count(self, db_conn):
+        _insert_reply(db_conn, "c1", submission_id="t3_old", replied_at="2020-01-01 00:00:00+00")
+        assert db.recent_reply_counts("x", "t3_old", 24)["in_submission"] == 1
+
+    def test_author_window(self, db_conn):
+        _insert_reply(db_conn, "c1", author="alice", replied_at="2020-01-01 00:00:00+00")
+        assert db.recent_reply_counts("alice", None, 24)["author_recent"] == 0
+        assert db.recent_reply_counts("alice", None, 24 * 365 * 100)["author_recent"] == 1
+
+    def test_none_author_and_submission(self, db_conn):
+        _insert_reply(db_conn, "c1", author=None, submission_id=None)
+        assert db.recent_reply_counts(None, None, 24) == {
+            "last_hour": 1, "author_recent": 0, "in_submission": 0,
+        }
 
 
 # ─────────────────────────────────────────────
-#  Analytics: overview
+#  Analytics
 # ─────────────────────────────────────────────
 class TestStatsOverview:
-    def test_empty_db(self, db_conn, patched_db_pool):
+    def test_empty_db(self, db_conn):
         result = db.stats_overview()
         assert result["total_replies"] == 0
         assert result["unique_subreddits"] == 0
         assert result["first_reply"] is None
         assert result["last_reply"] is None
 
-    def test_counts_with_data(self, db_conn, patched_db_pool):
+    def test_counts_with_data(self, db_conn):
         _insert_reply(db_conn, "c1", subreddit="python", author="alice")
         _insert_reply(db_conn, "c2", subreddit="django", author="bob")
         _insert_reply(db_conn, "c3", subreddit="python", author="alice")
@@ -148,71 +208,51 @@ class TestStatsOverview:
         assert result["last_reply"] is not None
 
 
-# ─────────────────────────────────────────────
-#  Analytics: by subreddit
-# ─────────────────────────────────────────────
 class TestStatsBySubreddit:
-    def test_empty(self, db_conn, patched_db_pool):
+    def test_empty(self, db_conn):
         assert db.stats_by_subreddit() == []
 
-    def test_ordering(self, db_conn, patched_db_pool):
+    def test_ordering(self, db_conn):
         _insert_reply(db_conn, "c1", subreddit="python")
         _insert_reply(db_conn, "c2", subreddit="python")
         _insert_reply(db_conn, "c3", subreddit="django")
-        result = db.stats_by_subreddit()
-        assert result[0]["subreddit"] == "python"
-        assert result[0]["replies"] == 2
-        assert result[1]["subreddit"] == "django"
-        assert result[1]["replies"] == 1
+        assert db.stats_by_subreddit() == [
+            {"subreddit": "python", "replies": 2},
+            {"subreddit": "django", "replies": 1},
+        ]
 
-    def test_limit(self, db_conn, patched_db_pool):
+    def test_limit(self, db_conn):
         for i in range(15):
             _insert_reply(db_conn, f"c{i}", subreddit=f"sub{i}")
-        result = db.stats_by_subreddit(limit=5)
-        assert len(result) == 5
+        assert len(db.stats_by_subreddit(limit=5)) == 5
 
-    def test_null_subreddits_excluded(self, db_conn, patched_db_pool):
+    def test_null_subreddits_excluded(self, db_conn):
         _insert_reply(db_conn, "c1", subreddit=None)
-        result = db.stats_by_subreddit()
-        assert result == []
+        assert db.stats_by_subreddit() == []
 
 
-# ─────────────────────────────────────────────
-#  Analytics: by trigger
-# ─────────────────────────────────────────────
 class TestStatsByTrigger:
-    def test_empty(self, db_conn, patched_db_pool):
+    def test_empty(self, db_conn):
         assert db.stats_by_trigger() == []
 
-    def test_counts(self, db_conn, patched_db_pool):
+    def test_counts(self, db_conn):
         _insert_reply(db_conn, "c1", trigger="help me")
         _insert_reply(db_conn, "c2", trigger="help me")
         _insert_reply(db_conn, "c3", trigger="how do I")
-        result = db.stats_by_trigger()
-        assert result[0]["trigger"] == "help me"
-        assert result[0]["hits"] == 2
+        assert db.stats_by_trigger()[0] == {"trigger": "help me", "hits": 2}
 
-    def test_null_triggers_excluded(self, db_conn, patched_db_pool):
+    def test_null_triggers_excluded(self, db_conn):
         _insert_reply(db_conn, "c1", trigger=None)
         assert db.stats_by_trigger() == []
 
 
-# ─────────────────────────────────────────────
-#  Analytics: by hour
-# ─────────────────────────────────────────────
 class TestStatsByHour:
-    def test_always_returns_24_buckets(self, db_conn, patched_db_pool):
+    def test_always_returns_24_zero_buckets(self, db_conn):
         result = db.stats_by_hour()
-        assert len(result) == 24
-        assert all("hour" in r and "replies" in r for r in result)
-        assert result[0]["hour"] == 0
-        assert result[23]["hour"] == 23
-
-    def test_zero_for_empty_hours(self, db_conn, patched_db_pool):
-        result = db.stats_by_hour()
+        assert [r["hour"] for r in result] == list(range(24))
         assert all(r["replies"] == 0 for r in result)
 
-    def test_counts_at_correct_hour(self, db_conn, patched_db_pool):
+    def test_counts_at_correct_utc_hour(self, db_conn):
         _insert_reply(db_conn, "c1", replied_at="2026-09-01 14:00:00+00")
         _insert_reply(db_conn, "c2", replied_at="2026-09-01 14:30:00+00")
         _insert_reply(db_conn, "c3", replied_at="2026-09-01 09:00:00+00")
@@ -221,82 +261,49 @@ class TestStatsByHour:
         assert result[9]["replies"] == 1
 
 
-# ─────────────────────────────────────────────
-#  Analytics: by day of week
-# ─────────────────────────────────────────────
 class TestStatsByDayOfWeek:
-    def test_always_returns_7_days(self, db_conn, patched_db_pool):
-        result = db.stats_by_day_of_week()
-        assert len(result) == 7
-        assert [r["day"] for r in result] == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    def test_always_returns_7_days(self, db_conn):
+        assert [r["day"] for r in db.stats_by_day_of_week()] == \
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-    def test_counts_on_correct_day(self, db_conn, patched_db_pool):
-        # 2026-09-07 is a Monday (ISO dow = 1)
+    def test_counts_on_correct_day(self, db_conn):
+        # 2026-09-07 is a Monday
         _insert_reply(db_conn, "c1", replied_at="2026-09-07 10:00:00+00")
         _insert_reply(db_conn, "c2", replied_at="2026-09-07 12:00:00+00")
-        result = db.stats_by_day_of_week()
-        monday = next(r for r in result if r["day"] == "Mon")
+        monday = next(r for r in db.stats_by_day_of_week() if r["day"] == "Mon")
         assert monday["replies"] == 2
 
 
-# ─────────────────────────────────────────────
-#  Analytics: over time
-# ─────────────────────────────────────────────
 class TestStatsOverTime:
-    def test_empty(self, db_conn, patched_db_pool):
-        result = db.stats_over_time(days=30)
-        assert result == []
+    def test_empty(self, db_conn):
+        assert db.stats_over_time(days=30) == []
 
-    def test_only_includes_recent_data(self, db_conn, patched_db_pool):
-        # Old comment (outside window)
+    def test_only_includes_recent_data(self, db_conn):
         _insert_reply(db_conn, "old", replied_at="2020-01-01 10:00:00+00")
-        # Recent comment (within 30-day window of now)
-        _insert_reply(db_conn, "new", replied_at="now()")
-        result = db.stats_over_time(days=30)
-        # Only the recent one should appear
-        assert len(result) == 1
+        _insert_reply(db_conn, "new")
+        assert len(db.stats_over_time(days=30)) == 1
 
-    def test_groups_by_day(self, db_conn, patched_db_pool):
-        _insert_reply(db_conn, "c1", replied_at="now()")
-        _insert_reply(db_conn, "c2", replied_at="now()")
-        result = db.stats_over_time(days=30)
-        assert result[0]["replies"] == 2
+    def test_groups_by_day(self, db_conn):
+        _insert_reply(db_conn, "c1")
+        _insert_reply(db_conn, "c2")
+        assert db.stats_over_time(days=30)[0]["replies"] == 2
 
 
-# ─────────────────────────────────────────────
-#  Analytics: top authors
-# ─────────────────────────────────────────────
 class TestStatsTopAuthors:
-    def test_empty(self, db_conn, patched_db_pool):
+    def test_empty(self, db_conn):
         assert db.stats_top_authors() == []
 
-    def test_ordering(self, db_conn, patched_db_pool):
+    def test_ordering(self, db_conn):
         _insert_reply(db_conn, "c1", author="alice")
         _insert_reply(db_conn, "c2", author="alice")
         _insert_reply(db_conn, "c3", author="bob")
-        result = db.stats_top_authors()
-        assert result[0]["author"] == "alice"
-        assert result[0]["triggers"] == 2
+        assert db.stats_top_authors()[0] == {"author": "alice", "triggers": 2}
 
-    def test_null_authors_excluded(self, db_conn, patched_db_pool):
+    def test_null_authors_excluded(self, db_conn):
         _insert_reply(db_conn, "c1", author=None)
         assert db.stats_top_authors() == []
 
-    def test_limit(self, db_conn, patched_db_pool):
+    def test_limit(self, db_conn):
         for i in range(15):
             _insert_reply(db_conn, f"c{i}", author=f"user{i}")
-        result = db.stats_top_authors(limit=5)
-        assert len(result) == 5
-
-
-# ─────────────────────────────────────────────
-#  get_config_updated_at
-# ─────────────────────────────────────────────
-class TestGetConfigUpdatedAt:
-    def test_returns_dict_of_floats(self, patched_db_pool):
-        _seed_config(patched_db_pool)
-        result = db.get_config_updated_at()
-        assert isinstance(result, dict)
-        for key in ("subreddits", "trigger_words", "responses"):
-            assert key in result
-            assert isinstance(result[key], float)
+        assert len(db.stats_top_authors(limit=5)) == 5

@@ -1,5 +1,0 @@
-praw>=7.7.0
-python-dotenv>=1.0.0
-flask>=3.0.0
-psycopg[binary]>=3.1.0
-psycopg-pool>=3.2.0

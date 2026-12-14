@@ -17,6 +17,7 @@ dependencies = [
     "flask>=3.0.0",
     "psycopg[binary]>=3.1.0",
     "psycopg-pool>=3.2.0",
+    "waitress>=3.0.0",
 ]
 
 [project.optional-dependencies]
@@ -33,9 +34,12 @@ reddit-bot = "redditbot.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+redditbot = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts   = "-v --tb=short"
+addopts   = "-v --tb=short -rs"   # -rs: list skipped tests and why
 
 [tool.ruff]
 line-length = 100

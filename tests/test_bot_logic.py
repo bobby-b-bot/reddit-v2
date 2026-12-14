@@ -1,545 +1,353 @@
 """
-Tests for the full bot reply flow using mocked PRAW and DB.
+Tests for the reply flow and main loop, with PRAW and the DB mocked.
 
-No real Reddit connection or Postgres instance required —
-everything is patched with unittest.mock.
+The db module is patched with autospec=True so that calls with the wrong
+signature fail here instead of in production.
 """
 
-import pytest
-import praw
+from unittest.mock import MagicMock, call, patch
+
+import praw.exceptions
 import prawcore
-from unittest.mock import MagicMock, patch, call, PropertyMock
+import pytest
+
+from redditbot import bot, config
+from redditbot.bot import CommentHandler
+
+NO_LIMITS_HIT = {"last_hour": 0, "author_recent": 0, "in_submission": 0}
 
 
 # ─────────────────────────────────────────────
-#  Helpers / factories
+#  Helpers / fixtures
 # ─────────────────────────────────────────────
-
 def make_comment(
     comment_id="abc123",
-    body="I need help me with this",
+    body="can you help me with this",
     author_name="some_user",
     subreddit_name="learnpython",
+    link_id="t3_post1",
 ):
-    """Build a realistic mock PRAW comment."""
     comment = MagicMock()
     comment.id = comment_id
     comment.body = body
-    comment.author = MagicMock()
-    comment.author.name = author_name
-    comment.subreddit = MagicMock()
+    comment.link_id = link_id
+    if author_name is None:
+        comment.author = None
+    else:
+        comment.author = MagicMock()
+        comment.author.name = author_name
     comment.subreddit.__str__ = lambda self: subreddit_name
     return comment
 
 
-def make_watcher(
-    subreddits=None,
-    trigger_words=None,
-    responses=None,
-    check_reload_return=False,
-):
-    """Build a mock BotDataWatcher."""
-    w = MagicMock()
-    w.subreddits    = subreddits    or ["learnpython"]
-    w.trigger_words = trigger_words or ["help me"]
-    w.responses     = responses     or ["Here to help!"]
-    w.check_reload.return_value = check_reload_return
-    return w
+class FakeWatcher:
+    def __init__(self, subreddits=None, trigger_words=None, responses=None, blocked_users=()):
+        self.subreddits = subreddits or ["learnpython"]
+        self.trigger_words = trigger_words or ["help me"]
+        self.responses = responses or ["Sure!"]
+        self.blocked_users = {u.lower() for u in blocked_users}
+        self.reload_results = []  # values returned by successive check_reload() calls
+
+    def is_blocked(self, username):
+        return username.lower() in self.blocked_users
+
+    def check_reload(self):
+        return self.reload_results.pop(0) if self.reload_results else False
+
+
+@pytest.fixture
+def fake_db():
+    with patch("redditbot.bot.db", autospec=True) as mock_db:
+        mock_db.has_replied.return_value = False
+        mock_db.recent_reply_counts.return_value = dict(NO_LIMITS_HIT)
+        yield mock_db
+
+
+@pytest.fixture
+def limits(monkeypatch):
+    """Default rate limits, regardless of the environment running the tests."""
+    monkeypatch.setattr(config, "MAX_REPLIES_PER_HOUR", 20)
+    monkeypatch.setattr(config, "AUTHOR_COOLDOWN_HOURS", 24)
+    monkeypatch.setattr(config, "MAX_REPLIES_PER_SUBMISSION", 1)
+
+
+def handler_for(watcher=None, username="my_bot"):
+    return CommentHandler(watcher or FakeWatcher(), username)
 
 
 # ─────────────────────────────────────────────
-#  contains_trigger (pure unit tests)
-# ─────────────────────────────────────────────
-class TestContainsTrigger:
-    """Exhaustive unit tests for the trigger-detection helper."""
-
-    def setup_method(self):
-        from redditbot.bot import contains_trigger
-        self.fn = contains_trigger
-
-    def test_single_word_match(self):
-        assert self.fn("help me please", ["help me"]) is True
-
-    def test_no_match(self):
-        assert self.fn("all good here", ["help me"]) is False
-
-    def test_case_insensitive_text(self):
-        assert self.fn("HELP ME NOW", ["help me"]) is True
-
-    def test_case_insensitive_trigger(self):
-        assert self.fn("help me now", ["HELP ME"]) is True
-
-    def test_multi_word_phrase(self):
-        assert self.fn("I am confused about this", ["confused about"]) is True
-
-    def test_first_of_multiple_triggers_matches(self):
-        assert self.fn("help me please", ["help me", "how do I"]) is True
-
-    def test_last_of_multiple_triggers_matches(self):
-        assert self.fn("how do I fix this", ["help me", "how do I"]) is True
-
-    def test_empty_triggers_list(self):
-        assert self.fn("help me", []) is False
-
-    def test_empty_text(self):
-        assert self.fn("", ["help me"]) is False
-
-    def test_both_empty(self):
-        assert self.fn("", []) is False
-
-    def test_trigger_as_substring(self):
-        assert self.fn("can anyone know the answer?", ["anyone know"]) is True
-
-    def test_no_partial_word_false_positive(self):
-        # "helper" should NOT match "help me"
-        assert self.fn("I am a helper", ["help me"]) is False
-
-
-# ─────────────────────────────────────────────
-#  build_reddit
+#  build_reddit / build_stream
 # ─────────────────────────────────────────────
 class TestBuildReddit:
-    def test_uses_config_credentials(self):
+    @pytest.fixture
+    def creds(self, monkeypatch):
+        for name, value in [
+            ("REDDIT_CLIENT_ID", "cid"), ("REDDIT_CLIENT_SECRET", "csec"),
+            ("REDDIT_USERNAME", "bot_user"), ("REDDIT_PASSWORD", "pass"),
+            ("REDDIT_USER_AGENT", "agent"),
+        ]:
+            monkeypatch.setattr(config, name, value)
+
+    def test_uses_config_credentials(self, creds):
+        with patch("redditbot.bot.praw.Reddit") as mock_reddit:
+            result = bot.build_reddit()
+        mock_reddit.assert_called_once_with(
+            client_id="cid", client_secret="csec", username="bot_user",
+            password="pass", user_agent="agent",
+        )
+        assert result is mock_reddit.return_value
+
+    def test_missing_credentials_raise(self, creds, monkeypatch):
+        monkeypatch.setattr(config, "REDDIT_PASSWORD", "")
         with patch("redditbot.bot.praw.Reddit") as mock_reddit, \
-             patch("redditbot.bot.config") as mock_config:
-            mock_config.REDDIT_CLIENT_ID     = "cid"
-            mock_config.REDDIT_CLIENT_SECRET = "csec"
-            mock_config.REDDIT_USERNAME      = "bot_user"
-            mock_config.REDDIT_PASSWORD      = "pass"
-            mock_config.REDDIT_USER_AGENT    = "agent"
-
-            from redditbot.bot import build_reddit
-            build_reddit()
-
-            mock_reddit.assert_called_once_with(
-                client_id="cid",
-                client_secret="csec",
-                username="bot_user",
-                password="pass",
-                user_agent="agent",
-            )
-
-    def test_returns_reddit_instance(self):
-        with patch("redditbot.bot.praw.Reddit") as mock_reddit, \
-             patch("redditbot.bot.config"):
-            instance = MagicMock()
-            mock_reddit.return_value = instance
-            from redditbot.bot import build_reddit
-            result = build_reddit()
-            assert result is instance
+             pytest.raises(RuntimeError, match="REDDIT_PASSWORD"):
+            bot.build_reddit()
+        mock_reddit.assert_not_called()
 
 
-# ─────────────────────────────────────────────
-#  build_stream
-# ─────────────────────────────────────────────
 class TestBuildStream:
     def test_joins_subreddits_with_plus(self):
         reddit = MagicMock()
-        from redditbot.bot import build_stream
-        build_stream(reddit, ["python", "django", "flask"])
+        bot.build_stream(reddit, ["python", "django", "flask"])
         reddit.subreddit.assert_called_once_with("python+django+flask")
 
-    def test_calls_stream_comments(self):
+    def test_uses_pause_after_so_quiet_streams_still_tick(self):
         reddit = MagicMock()
-        from redditbot.bot import build_stream
-        build_stream(reddit, ["learnpython"])
-        reddit.subreddit().stream.comments.assert_called_once_with(skip_existing=True)
-
-    def test_single_subreddit(self):
-        reddit = MagicMock()
-        from redditbot.bot import build_stream
-        build_stream(reddit, ["python"])
-        reddit.subreddit.assert_called_once_with("python")
+        bot.build_stream(reddit, ["learnpython"])
+        reddit.subreddit().stream.comments.assert_called_once_with(skip_existing=True, pause_after=0)
 
 
 # ─────────────────────────────────────────────
-#  Core reply flow
+#  CommentHandler
 # ─────────────────────────────────────────────
-class TestReplyFlow:
-    """
-    Tests for the main comment-processing loop.
-    We inject a fake stream of comments and assert correct behaviour.
-    """
-
-    def _run_once(self, comments, watcher=None, replied_ids=None, bot_username="my_bot"):
-        """
-        Drive the bot's inner loop with a fixed list of comments then
-        raise KeyboardInterrupt to stop the outer while-loop cleanly.
-        """
-        from redditbot import bot
-
-        watcher = watcher or make_watcher()
-        replied_ids = replied_ids or set()
-
-        # The stream yields our comments then raises KeyboardInterrupt
-        stream = iter(comments + [KeyboardInterrupt()])
-
-        def fake_stream_iter():
-            for item in stream:
-                if isinstance(item, type) and issubclass(item, BaseException):
-                    raise item()
-                elif isinstance(item, BaseException):
-                    raise item
-                yield item
-
-        reddit = MagicMock()
-        reddit.subreddit().stream.comments.return_value = fake_stream_iter()
-
-        with patch.object(bot, "build_reddit", return_value=reddit), \
-             patch.object(bot, "load_replied_ids", return_value=replied_ids), \
-             patch.object(bot, "save_replied_id") as mock_save, \
-             patch.object(bot.config, "BotDataWatcher", return_value=watcher), \
-             patch.object(bot.config, "REDDIT_USERNAME", bot_username), \
-             patch("redditbot.bot.build_stream", return_value=fake_stream_iter()):
-            bot.run()
-
-        return mock_save
-
-    # ── Happy path ──────────────────────────────────────────────────────────
-    def test_replies_to_triggered_comment(self):
-        comment = make_comment(body="help me understand this")
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
+@pytest.mark.usefixtures("limits")
+class TestCommentHandler:
+    def test_replies_and_saves_metadata(self, fake_db):
+        comment = make_comment(comment_id="xyz99", body="help me please",
+                               author_name="alice", subreddit_name="python")
+        assert handler_for().handle(comment) is True
 
         comment.reply.assert_called_once_with("Sure!")
-        mock_save.assert_called_once()
-
-    def test_saves_correct_metadata(self):
-        comment = make_comment(
-            comment_id="xyz99",
-            body="help me please",
-            author_name="alice",
-            subreddit_name="python",
-        )
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        mock_save.assert_called_once_with(
-            "xyz99",
-            subreddit="python",
-            trigger="help me",
-            author="alice",
-            response="Sure!",
+        fake_db.save_replied_id.assert_called_once_with(
+            "xyz99", subreddit="python", trigger="help me", author="alice",
+            response="Sure!", submission_id="t3_post1",
         )
 
-    def test_no_reply_when_no_trigger(self):
-        comment = make_comment(body="everything is totally fine here")
-        watcher = make_watcher(trigger_words=["help me"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
+    def test_no_reply_without_trigger(self, fake_db):
+        comment = make_comment(body="everything is totally fine")
+        assert handler_for().handle(comment) is False
         comment.reply.assert_not_called()
-        mock_save.assert_not_called()
+        fake_db.has_replied.assert_not_called()  # no DB work for ordinary comments
 
-    # ── Deduplication ───────────────────────────────────────────────────────
-    def test_skips_already_replied_comment(self):
-        comment = make_comment(comment_id="already_done", body="help me!")
-        watcher = make_watcher(trigger_words=["help me"])
+    def test_no_reply_on_partial_word(self, fake_db):
+        comment = make_comment(body="I am a helper")
+        assert handler_for().handle(comment) is False
 
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value={"already_done"}), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
+    def test_saves_first_matching_trigger(self, fake_db):
+        watcher = FakeWatcher(trigger_words=["help me", "how do I", "confused about"])
+        handler_for(watcher).handle(make_comment(body="how do I fix this, I'm confused about it"))
+        assert fake_db.save_replied_id.call_args.kwargs["trigger"] == "how do I"
 
-        comment.reply.assert_not_called()
-        mock_save.assert_not_called()
-
-    def test_does_not_reply_twice_in_same_session(self):
-        """Two identical comments in the stream — only the first gets a reply."""
-        c1 = make_comment(comment_id="dup", body="help me!")
-        c2 = make_comment(comment_id="dup", body="help me!")
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([c1, c2, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        assert c1.reply.call_count == 1
-
-    # ── Self-reply guard ────────────────────────────────────────────────────
-    def test_skips_own_comments(self):
-        comment = make_comment(body="help me!", author_name="MY_BOT")
-        watcher = make_watcher(trigger_words=["help me"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        comment.reply.assert_not_called()
-        mock_save.assert_not_called()
-
-    def test_self_check_is_case_insensitive(self):
-        """Bot username check should be case-insensitive."""
-        comment = make_comment(body="help me!", author_name="My_Bot")
-        watcher = make_watcher(trigger_words=["help me"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
+    # ── Deduplication ──
+    def test_skips_comment_already_in_db(self, fake_db):
+        fake_db.has_replied.return_value = True
+        comment = make_comment()
+        assert handler_for().handle(comment) is False
         comment.reply.assert_not_called()
 
-    # ── API error handling ──────────────────────────────────────────────────
-    def test_api_error_does_not_save_reply(self):
-        """If comment.reply() raises APIException, the ID must NOT be persisted."""
-        comment = make_comment(body="help me!")
-        comment.reply.side_effect = praw.exceptions.APIException(
-            error_type="RATELIMIT", message="take a break", field=""
+    def test_does_not_reply_twice_in_same_session(self, fake_db):
+        handler = handler_for()
+        c1, c2 = make_comment(comment_id="dup"), make_comment(comment_id="dup")
+        assert handler.handle(c1) is True
+        assert handler.handle(c2) is False
+        c2.reply.assert_not_called()
+
+    def test_session_cache_prevents_duplicate_when_db_save_fails(self, fake_db):
+        fake_db.save_replied_id.side_effect = Exception("DB down")
+        handler = handler_for()
+        assert handler.handle(make_comment(comment_id="c1")) is True  # error logged, not raised
+        second = make_comment(comment_id="c1")
+        assert handler.handle(second) is False
+        second.reply.assert_not_called()
+
+    def test_recent_cache_is_bounded(self, fake_db, monkeypatch):
+        monkeypatch.setattr(CommentHandler, "_RECENT_MAX", 3)
+        handler = handler_for()
+        for i in range(5):
+            handler.handle(make_comment(comment_id=f"c{i}", author_name=f"user{i}"))
+        assert list(handler._recent) == ["c2", "c3", "c4"]
+
+    # ── Authors ──
+    @pytest.mark.parametrize("author", ["my_bot", "MY_BOT", "My_Bot"])
+    def test_skips_own_comments(self, fake_db, author):
+        comment = make_comment(author_name=author)
+        assert handler_for(username="my_bot").handle(comment) is False
+        comment.reply.assert_not_called()
+
+    def test_skips_automoderator(self, fake_db):
+        comment = make_comment(author_name="AutoModerator")
+        assert handler_for().handle(comment) is False
+
+    def test_skips_blocked_user_case_insensitive(self, fake_db):
+        watcher = FakeWatcher(blocked_users=["spambot"])
+        comment = make_comment(author_name="SpamBot")
+        assert handler_for(watcher).handle(comment) is False
+        comment.reply.assert_not_called()
+
+    def test_non_blocked_user_gets_reply(self, fake_db):
+        watcher = FakeWatcher(blocked_users=["spambot"])
+        assert handler_for(watcher).handle(make_comment(author_name="good_user")) is True
+
+    def test_handles_deleted_author(self, fake_db):
+        comment = make_comment(author_name=None)
+        assert handler_for().handle(comment) is True
+        assert fake_db.save_replied_id.call_args.kwargs["author"] is None
+
+    # ── Reply errors ──
+    def test_reddit_api_error_is_not_recorded(self, fake_db):
+        comment = make_comment()
+        comment.reply.side_effect = praw.exceptions.RedditAPIException(
+            [["RATELIMIT", "take a break", None]]
         )
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
+        assert handler_for().handle(comment) is False
+        fake_db.save_replied_id.assert_not_called()
 
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
+    # ── Deleted comments ──
+    def test_already_deleted_comment_is_ignored(self, fake_db):
+        comment = make_comment(body="[deleted]", author_name=None)
+        assert handler_for().handle(comment) is False
+        comment.reply.assert_not_called()
 
-        mock_save.assert_not_called()
-
-    # ── Random response selection ────────────────────────────────────────────
-    def test_response_is_chosen_from_list(self):
-        comment = make_comment(body="help me!")
-        responses = ["Response A", "Response B", "Response C"]
-        watcher = make_watcher(trigger_words=["help me"], responses=responses)
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        actual_reply = comment.reply.call_args[0][0]
-        assert actual_reply in responses
-
-    def test_random_choice_uses_full_list(self):
-        """Patch random.choice to verify it receives the full response list."""
-        comment = make_comment(body="help me!")
-        responses = ["A", "B", "C"]
-        watcher = make_watcher(trigger_words=["help me"], responses=responses)
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.random.choice", return_value="A") as mock_choice, \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        mock_choice.assert_called_once_with(responses)
-
-    # ── Multiple comments in stream ─────────────────────────────────────────
-    def test_processes_multiple_triggered_comments(self):
-        comments = [
-            make_comment(comment_id="c1", body="help me with A"),
-            make_comment(comment_id="c2", body="help me with B"),
-            make_comment(comment_id="c3", body="no trigger here"),
-        ]
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter(comments + [KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        comments[0].reply.assert_called_once()
-        comments[1].reply.assert_called_once()
-        comments[2].reply.assert_not_called()
-        assert mock_save.call_count == 2
-
-    # ── Trigger matching — correct trigger saved ────────────────────────────
-    def test_saves_first_matching_trigger(self):
-        comment = make_comment(body="how do I fix this confusing error")
-        watcher = make_watcher(
-            trigger_words=["help me", "how do I", "confused about"],
-            responses=["Here!"],
+    def test_comment_deleted_before_reply(self, fake_db):
+        """Matched, then deleted before the reply was posted: Reddit rejects the reply."""
+        handler = handler_for(FakeWatcher(responses=["A", "B"]))
+        comment = make_comment(comment_id="gone")
+        comment.reply.side_effect = praw.exceptions.RedditAPIException(
+            [["DELETED_COMMENT", "that comment has been deleted", "parent"]]
         )
 
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
+        assert handler.handle(comment) is False  # logged, not raised
+        fake_db.save_replied_id.assert_not_called()  # doesn't count towards rate limits
+        assert "gone" not in handler._recent
+        assert handler._last_response is None  # its response doesn't count as "last used"
 
-        _, kwargs = mock_save.call_args
-        assert kwargs["trigger"] == "how do I"
+        # The bot carries on normally with the next comment
+        assert handler.handle(make_comment(comment_id="next", author_name="bob")) is True
 
-    # ── Error recovery ──────────────────────────────────────────────────────
-    def test_server_error_triggers_sleep_and_retry(self):
-        """ServerError should be caught, sleep called, then loop retries."""
-        call_count = {"n": 0}
+    def test_forbidden_is_not_recorded(self, fake_db):
+        comment = make_comment()
+        comment.reply.side_effect = prawcore.exceptions.Forbidden(MagicMock(status_code=403))
+        assert handler_for().handle(comment) is False
+        fake_db.save_replied_id.assert_not_called()
 
-        def stream_factory(*a, **kw):
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                raise prawcore.exceptions.ServerError(MagicMock())
-            raise KeyboardInterrupt()
+    # ── Responses ──
+    def test_does_not_repeat_previous_response(self, fake_db):
+        handler = handler_for(FakeWatcher(responses=["A", "B"]))
+        replies = []
+        for i in range(6):
+            c = make_comment(comment_id=f"c{i}", author_name=f"user{i}")
+            handler.handle(c)
+            replies.append(c.reply.call_args.args[0])
+        assert all(a != b for a, b in zip(replies, replies[1:], strict=False))
 
-        watcher = make_watcher()
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.config.STREAM_PAUSE_ON_ERROR", 0), \
-             patch("redditbot.bot.time.sleep") as mock_sleep, \
-             patch("redditbot.bot.build_stream", side_effect=stream_factory):
-            from redditbot import bot
-            bot.run()
-
-        mock_sleep.assert_called_once_with(0)
-
-    def test_network_error_triggers_sleep_and_retry(self):
-        call_count = {"n": 0}
-
-        def stream_factory(*a, **kw):
-            call_count["n"] += 1
-            if call_count["n"] == 1:
-                raise prawcore.exceptions.RequestException(MagicMock())
-            raise KeyboardInterrupt()
-
-        watcher = make_watcher()
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.config.STREAM_PAUSE_ON_ERROR", 0), \
-             patch("redditbot.bot.time.sleep") as mock_sleep, \
-             patch("redditbot.bot.build_stream", side_effect=stream_factory):
-            from redditbot import bot
-            bot.run()
-
-        mock_sleep.assert_called_once_with(0)
-
-    # ── Anonymous author guard ───────────────────────────────────────────────
-    def test_skips_blocked_user(self):
-        """Bot must not reply to usernames on the blocklist."""
-        comment = make_comment(body="help me!", author_name="spambot123")
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-        watcher.blocked_users = ["spambot123"]
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
-        comment.reply.assert_not_called()
-        mock_save.assert_not_called()
-
-    def test_blocklist_check_is_case_insensitive(self):
-        """Blocked user 'SpamBot' should match comment author 'spambot'."""
-        comment = make_comment(body="help me!", author_name="SpamBot")
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-        watcher.blocked_users = ["spambot"]
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
-            bot.run()
-
+    # ── Rate limits ──
+    def test_hourly_cap(self, fake_db):
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "last_hour": 20}
+        comment = make_comment()
+        assert handler_for().handle(comment) is False
         comment.reply.assert_not_called()
 
-    def test_non_blocked_user_still_gets_reply(self):
-        """Non-blocked users should still receive replies normally."""
-        comment = make_comment(body="help me!", author_name="good_user")
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-        watcher.blocked_users = ["spambot"]
+    def test_author_cooldown(self, fake_db):
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 1}
+        assert handler_for().handle(make_comment()) is False
 
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id"), \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
+    def test_author_cooldown_ignored_for_deleted_author(self, fake_db):
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "author_recent": 1}
+        assert handler_for().handle(make_comment(author_name=None)) is True
+
+    def test_thread_limit(self, fake_db):
+        fake_db.recent_reply_counts.return_value = {**NO_LIMITS_HIT, "in_submission": 1}
+        assert handler_for().handle(make_comment()) is False
+
+    def test_rate_limit_query_arguments(self, fake_db):
+        handler_for().handle(make_comment(author_name="alice", link_id="t3_xyz"))
+        fake_db.recent_reply_counts.assert_called_once_with("alice", "t3_xyz", 24)
+
+    def test_limits_disabled_skip_query(self, fake_db, monkeypatch):
+        monkeypatch.setattr(config, "MAX_REPLIES_PER_HOUR", 0)
+        monkeypatch.setattr(config, "AUTHOR_COOLDOWN_HOURS", 0)
+        monkeypatch.setattr(config, "MAX_REPLIES_PER_SUBMISSION", 0)
+        assert handler_for().handle(make_comment()) is True
+        fake_db.recent_reply_counts.assert_not_called()
+
+
+# ─────────────────────────────────────────────
+#  Main loop
+# ─────────────────────────────────────────────
+def stream_of(*items):
+    """A stream generator that yields items and raises any exception items."""
+    def gen():
+        for item in items:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    return gen()
+
+
+@pytest.mark.usefixtures("limits")
+class TestRunLoop:
+    @pytest.fixture
+    def env(self, fake_db, monkeypatch):
+        """Patch everything run() touches; returns (watcher, mock_sleep, mock_tick)."""
+        monkeypatch.setattr(config, "REDDIT_USERNAME", "my_bot")
+        monkeypatch.setattr(config, "STREAM_PAUSE_ON_ERROR", 7)
+        monkeypatch.setattr(config, "STREAM_IDLE_SLEEP", 3)
+        watcher = FakeWatcher()
+        with patch.object(bot, "build_reddit"), \
+             patch.object(bot, "BotDataWatcher", return_value=watcher), \
+             patch.object(bot.time, "sleep") as mock_sleep, \
+             patch.object(bot.bot_state, "tick") as mock_tick:
+            yield watcher, mock_sleep, mock_tick
+
+    def test_replies_to_comments_from_stream(self, env):
+        comment = make_comment()
+        with patch.object(bot, "build_stream", return_value=stream_of(comment, KeyboardInterrupt())):
             bot.run()
-
         comment.reply.assert_called_once_with("Sure!")
 
-    def test_handles_deleted_author_gracefully(self):
-        """comment.author can be None for deleted accounts — must not crash."""
-        comment = make_comment(body="help me!")
-        comment.author = None  # simulate deleted Reddit account
-        watcher = make_watcher(trigger_words=["help me"], responses=["Sure!"])
-
-        with patch("redditbot.bot.build_reddit"), \
-             patch("redditbot.bot.load_replied_ids", return_value=set()), \
-             patch("redditbot.bot.save_replied_id") as mock_save, \
-             patch("redditbot.bot.config.BotDataWatcher", return_value=watcher), \
-             patch("redditbot.bot.config.REDDIT_USERNAME", "my_bot"), \
-             patch("redditbot.bot.build_stream", return_value=iter([comment, KeyboardInterrupt()])):
-            from redditbot import bot
+    def test_idle_poll_ticks_and_sleeps(self, env):
+        _, mock_sleep, mock_tick = env
+        with patch.object(bot, "build_stream", return_value=stream_of(None, None, KeyboardInterrupt())):
             bot.run()
+        assert mock_tick.call_count == 2
+        assert mock_sleep.call_args_list == [call(3), call(3)]
 
-        # Should still reply (anonymous comments are fine)
-        comment.reply.assert_called_once_with("Sure!")
-        # author should be saved as None
-        _, kwargs = mock_save.call_args
-        assert kwargs["author"] is None
+    def test_rebuilds_stream_when_subreddits_change(self, env):
+        watcher, _, _ = env
+        watcher.reload_results = [True]
+
+        def first_stream():
+            watcher.subreddits = ["python"]  # simulates the reload's effect
+            yield None
+
+        streams = [first_stream(), stream_of(KeyboardInterrupt())]
+        with patch.object(bot, "build_stream", side_effect=lambda *a: streams.pop(0)) as build:
+            bot.run()
+        assert [c.args[1] for c in build.call_args_list] == [["learnpython"], ["python"]]
+
+    @pytest.mark.parametrize("error", [
+        prawcore.exceptions.ServerError(MagicMock()),
+        prawcore.exceptions.RequestException(Exception("boom"), (), {}),
+        ValueError("unexpected"),
+    ])
+    def test_errors_sleep_then_retry(self, env, error):
+        _, mock_sleep, _ = env
+        streams = [stream_of(error), stream_of(KeyboardInterrupt())]
+        with patch.object(bot, "build_stream", side_effect=lambda *a: streams.pop(0)) as build:
+            bot.run()
+        mock_sleep.assert_called_once_with(7)
+        assert build.call_count == 2
+
+    def test_keyboard_interrupt_while_building_stream_exits_cleanly(self, env):
+        with patch.object(bot, "build_stream", side_effect=KeyboardInterrupt):
+            bot.run()  # must not raise

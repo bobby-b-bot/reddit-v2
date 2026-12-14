@@ -7,38 +7,45 @@ Package entry point. Invoked by:
   python main.py      (repo root convenience wrapper)
 
 Bot runs in the main thread; Web UI runs in a background daemon thread.
-Visit http://localhost:5000 to manage config and view analytics.
 """
 
 import logging
+import sys
 import threading
+from pathlib import Path
 
-from redditbot import bot, db, web_ui
+from redditbot import bot, config, db, web_ui
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s  [%(levelname)s]  %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("bot.log", encoding="utf-8"),
-    ],
-)
-log = logging.getLogger(__name__)
+log = logging.getLogger("redditbot")
+
+
+def setup_logging() -> None:
+    """Log to stdout, and also to LOG_FILE if set."""
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if config.LOG_FILE:
+        path = Path(config.LOG_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(path, encoding="utf-8"))
+    logging.basicConfig(
+        level=config.LOG_LEVEL,
+        format="%(asctime)s  [%(levelname)s]  %(name)s: %(message)s",
+        handlers=handlers,
+    )
 
 
 def main() -> None:
-    # ── Initialise Postgres (creates tables, seeds defaults) ──
+    setup_logging()
+
+    missing = config.missing_credentials()
+    if missing:
+        log.error("Missing required environment variables: %s (see .env.example)", ", ".join(missing))
+        sys.exit(1)
+
+    # ── Initialise Postgres (creates/migrates tables, seeds defaults) ──
     db.init()
 
     # ── Start web UI in a background daemon thread ──
-    ui_thread = threading.Thread(
-        target=web_ui.start,
-        kwargs={"host": "0.0.0.0", "port": 5000},
-        name="WebUI",
-        daemon=True,  # dies automatically when the main thread exits
-    )
-    ui_thread.start()
-    log.info("🌐 Web UI started at http://localhost:5000")
+    threading.Thread(target=web_ui.start, name="WebUI", daemon=True).start()
 
     # ── Run the bot in the main thread (blocking) ──
     log.info("🤖 Starting Reddit bot...")

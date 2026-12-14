@@ -1,19 +1,17 @@
 """
 Shared pytest fixtures.
 
-The `db_conn` fixture spins up a real Postgres connection using the
-DATABASE_URL environment variable (set automatically in CI by the
-Postgres service defined in ci.yml, or locally via .env).
-
-Tests that need a DB are marked with @pytest.mark.usefixtures("db_conn")
-or accept `db_conn` as a parameter directly.
+DB-backed fixtures use a real Postgres via DATABASE_URL (set in CI by the
+Postgres service in .github/workflows/ci.yml, or locally via .env) and are
+skipped when it isn't set, or fail when REQUIRE_DB is set. Everything else
+runs without a database.
 """
 
 import os
+
 import pytest
-import psycopg
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from redditbot import db as redditbot_db
 
@@ -21,78 +19,76 @@ from redditbot import db as redditbot_db
 # ─────────────────────────────────────────────
 #  Database fixtures
 # ─────────────────────────────────────────────
-
 @pytest.fixture(scope="session")
 def db_pool():
     """
-    Create a connection pool for the test session.
-    Each test module shares the same pool but gets its own clean tables.
-    Skips automatically if DATABASE_URL is not set.
+    Session-wide connection pool. Skips if DATABASE_URL is not set,
+    unless REQUIRE_DB is set (as in CI), in which case it fails instead.
     """
     dsn = os.environ.get("DATABASE_URL")
     if not dsn:
+        if os.environ.get("REQUIRE_DB"):
+            pytest.fail("REQUIRE_DB is set but DATABASE_URL is not — DB tests cannot run")
         pytest.skip("DATABASE_URL not set — skipping DB tests")
 
-    pool = ConnectionPool(
-        dsn,
-        min_size=1,
-        max_size=3,
-        kwargs={"row_factory": dict_row},
-    )
+    pool = ConnectionPool(dsn, min_size=1, max_size=3, kwargs={"row_factory": dict_row}, open=True)
+    try:
+        pool.wait(timeout=5)  # fail fast instead of a 30 s timeout in every DB test
+    except PoolTimeout:
+        pool.close()
+        pytest.fail(
+            "DATABASE_URL is set but Postgres is not reachable — is the test database "
+            "running? (e.g. `docker start reddit-bot-test`)"
+        )
     yield pool
     pool.close()
 
 
-@pytest.fixture(scope="function")
-def db_conn(db_pool):
-    """
-    Provide a single DB connection per test, wrapped in a transaction
-    that is always rolled back — so each test starts with a clean slate.
-    """
-    with db_pool.connection() as conn:
-        # Create tables (idempotent)
+def _reset_tables(pool) -> None:
+    with pool.connection() as conn:
         conn.execute(redditbot_db._DDL)
-        conn.commit()
-
-        # Truncate between tests for isolation
-        conn.execute("TRUNCATE TABLE replied_comments, bot_config RESTART IDENTITY CASCADE")
-        conn.commit()
-
-        yield conn
+        conn.execute("TRUNCATE TABLE replied_comments, bot_config")
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def patched_db_pool(db_pool, monkeypatch):
-    """
-    Patch redditbot.db._pool so all db.* calls use the test pool.
-    This lets us test db functions without calling db.init().
-    """
+    """Point redditbot.db at the test pool (no db.init()), with empty tables."""
     monkeypatch.setattr(redditbot_db, "_pool", db_pool)
-    # Truncate for isolation
-    with db_pool.connection() as conn:
-        conn.execute(redditbot_db._DDL)
-        conn.execute("TRUNCATE TABLE replied_comments, bot_config RESTART IDENTITY CASCADE")
-        conn.commit()
+    _reset_tables(db_pool)
     yield db_pool
+
+
+@pytest.fixture
+def db_conn(patched_db_pool):
+    """A raw connection for inserting fixture rows directly."""
+    with patched_db_pool.connection() as conn:
+        yield conn
 
 
 # ─────────────────────────────────────────────
 #  Web UI fixtures
 # ─────────────────────────────────────────────
+@pytest.fixture
+def flask_app(monkeypatch):
+    """The Flask app in test mode, with auth disabled unless a test enables it."""
+    from redditbot import web_ui
+    monkeypatch.setattr(web_ui, "_UI_USERNAME", "admin")
+    monkeypatch.setattr(web_ui, "_UI_PASSWORD", "")
+    web_ui.app.config["TESTING"] = True
+    web_ui.app.config.pop("BRANDING", None)  # re-read BRAND_* per test
+    yield web_ui.app
+    web_ui.app.config.pop("BRANDING", None)
 
-@pytest.fixture(scope="session")
-def flask_app():
-    """Return the Flask app in test mode."""
-    from redditbot.web_ui import app
-    app.config["TESTING"] = True
-    return app
+
+@pytest.fixture
+def app_client(flask_app):
+    """Flask test client with no database behind it."""
+    with flask_app.test_client() as c:
+        yield c
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def client(flask_app, patched_db_pool):
-    """
-    Flask test client with the DB pool patched in.
-    Every test gets fresh tables.
-    """
+    """Flask test client backed by the (clean) test database."""
     with flask_app.test_client() as c:
         yield c

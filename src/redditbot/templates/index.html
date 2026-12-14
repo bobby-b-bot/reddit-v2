@@ -3,8 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Reddit Bot — Control Panel</title>
+  <title>{{ brand.name }} — Control Panel</title>
+  {% if brand.logo_url %}<link rel="icon" href="{{ brand.logo_url }}" />{% endif %}
   <style>
+    /* Branding: set via BRAND_* environment variables (validated server-side) */
+    :root { --brand-accent: {{ brand.accent_color }}; }
+
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
@@ -20,7 +24,11 @@
       margin-bottom: 2.5rem;
     }
     header h1 { font-size: 1.8rem; font-weight: 700; }
-    header h1 span { color: #ff4500; }
+    header h1 span { color: var(--brand-accent); }
+    header h1 .brand-logo {
+      height: 2.2rem; max-width: 6rem; object-fit: contain;
+      vertical-align: middle; margin-right: .4rem; border-radius: 6px;
+    }
     header p  { color: #8b949e; margin-top: .4rem; font-size: .95rem; }
 
     .grid {
@@ -309,8 +317,12 @@
 <body>
 
 <header>
-  <h1>🤖 Reddit Bot <span>Control Panel</span></h1>
-  <p>Edit subreddits, triggers and responses live — the bot picks up changes instantly.</p>
+  <h1>
+    {%- if brand.logo_url %}<img class="brand-logo" src="{{ brand.logo_url }}" alt="" />
+    {%- elif brand.icon %}{{ brand.icon }} {% endif -%}
+    {{ brand.name }} <span>Control Panel</span>
+  </h1>
+  <p>{{ brand.tagline }}</p>
 </header>
 
 <!-- ── Tab navigation ── -->
@@ -437,9 +449,66 @@
   // ── State ──────────────────────────────────────────────
   const state = { subreddits: [], trigger_words: [], responses: [], blocked_users: [] };
 
+  // ── Generic tag input ──────────────────────────────────
+  function focusInput(id) { document.getElementById(id).focus(); }
+
+  // Wires up one tag box. Call once per box: it reads state[key] on every
+  // render, so replacing the array (e.g. after loading) is fine.
+  function makeTagBox(boxId, inputId, key, cssClass, normalize = v => v) {
+    const box   = document.getElementById(boxId);
+    const input = document.getElementById(inputId);
+
+    function render() {
+      [...box.querySelectorAll(".tag")].forEach(t => t.remove());
+      state[key].forEach((val, i) => {
+        const tag = document.createElement("div");
+        tag.className = `tag ${cssClass}`;
+        const label = document.createElement("span");
+        label.textContent = val;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.title = "Remove";
+        btn.textContent = "×";
+        btn.addEventListener("click", () => { state[key].splice(i, 1); render(); });
+        tag.append(label, btn);
+        box.insertBefore(tag, input);
+      });
+      updateCounts();
+    }
+
+    function add(raw) {
+      const val = normalize(raw.trim());
+      if (val && !state[key].includes(val)) { state[key].push(val); render(); }
+    }
+
+    input.addEventListener("keydown", e => {
+      if (["Enter", ",", "Tab"].includes(e.key)) {
+        e.preventDefault();
+        add(input.value);
+        input.value = "";
+      } else if (e.key === "Backspace" && input.value === "" && state[key].length) {
+        state[key].pop();
+        render();
+      }
+    });
+
+    // Commit whatever is still typed in the input (used before saving)
+    function flush() { add(input.value); input.value = ""; }
+
+    return { render, flush };
+  }
+
+  const stripR = v => v.replace(/^r\//i, "");
+  const stripU = v => v.replace(/^u\//i, "");
+  const tagBoxes = [
+    makeTagBox("sub-box",   "sub-input",   "subreddits",    "subreddit", stripR),
+    makeTagBox("trig-box",  "trig-input",  "trigger_words", "trigger"),
+    makeTagBox("block-box", "block-input", "blocked_users", "purple",    stripU),
+  ];
+
   // ── Boot ───────────────────────────────────────────────
   fetch("/api/data")
-    .then(r => r.json())
+    .then(r => r.ok ? r.json() : r.json().then(d => Promise.reject(d.error || r.status)))
     .then(data => {
       state.subreddits    = data.subreddits    || [];
       state.trigger_words = data.trigger_words || [];
@@ -447,47 +516,7 @@
       state.blocked_users = data.blocked_users || [];
       renderAll();
     })
-    .catch(() => showStatus("Failed to load bot_data.json", false));
-
-  // ── Generic tag input ──────────────────────────────────
-  function focusInput(id) { document.getElementById(id).focus(); }
-
-  function makeTagBox(boxId, inputId, arr, cssClass) {
-    const box   = document.getElementById(boxId);
-    const input = document.getElementById(inputId);
-
-    function render() {
-      // Remove existing tags (keep the input)
-      [...box.querySelectorAll(".tag")].forEach(t => t.remove());
-      arr.forEach((val, i) => {
-        const tag = document.createElement("div");
-        tag.className = `tag ${cssClass}`;
-        tag.innerHTML = `<span>${escHtml(val)}</span><button title="Remove" onclick="removeTag(${JSON.stringify(arr)}, ${i}, '${boxId}', '${inputId}', '${cssClass}')">×</button>`;
-        box.insertBefore(tag, input);
-      });
-      updateCounts();
-    }
-
-    input.addEventListener("keydown", e => {
-      if (["Enter", ",", "Tab"].includes(e.key)) {
-        e.preventDefault();
-        const val = input.value.trim().replace(/^r\//, "");
-        if (val && !arr.includes(val)) { arr.push(val); render(); }
-        input.value = "";
-      } else if (e.key === "Backspace" && input.value === "" && arr.length) {
-        arr.pop();
-        render();
-      }
-    });
-
-    render();
-    return render;
-  }
-
-  function removeTag(arr, i, boxId, inputId, cssClass) {
-    arr.splice(i, 1);
-    makeTagBox(boxId, inputId, arr, cssClass);
-  }
+    .catch(err => showStatus("❌ Failed to load config: " + err, false));
 
   // ── Responses ──────────────────────────────────────────
   function renderResponses() {
@@ -527,9 +556,7 @@
 
   // ── Render all ─────────────────────────────────────────
   function renderAll() {
-    makeTagBox("sub-box",   "sub-input",   state.subreddits,    "subreddit");
-    makeTagBox("trig-box",  "trig-input",  state.trigger_words, "trigger");
-    makeTagBox("block-box", "block-input", state.blocked_users, "purple");
+    tagBoxes.forEach(b => b.render());
     renderResponses();
   }
 
@@ -538,23 +565,9 @@
     const btn = document.getElementById("save-btn");
     btn.disabled = true;
 
-    // Flush any partially typed tag inputs
-    [
-      ["sub-input",   "subreddits",    true],
-      ["trig-input",  "trigger_words", false],
-      ["block-input", "blocked_users", false],
-    ].forEach(([id, key, stripR]) => {
-      const el  = document.getElementById(id);
-      let val = el.value.trim();
-      if (stripR) val = val.replace(/^r\//, "");
-      if (val && !state[key].includes(val)) {
-        state[key].push(val);
-        el.value = "";
-        renderAll();
-      }
-    });
+    // Commit any partially typed tag inputs (responses are bound via oninput)
+    tagBoxes.forEach(b => b.flush());
 
-    // Flush any partially typed response textareas (already bound via oninput)
     const payload = {
       subreddits:    state.subreddits.filter(s => s.trim()),
       trigger_words: state.trigger_words.filter(t => t.trim()),
@@ -567,7 +580,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     })
-    .then(r => r.json())
+    .then(r => r.json().catch(() => ({ error: "HTTP " + r.status })))
     .then(data => {
       if (data.ok) showStatus("✅ " + data.message, true);
       else         showStatus("❌ " + data.error,   false);
