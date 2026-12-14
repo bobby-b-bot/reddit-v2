@@ -24,12 +24,11 @@ class TestPackagedFile:
         for key in ("subreddits", "trigger_words", "responses"):
             assert loaded["config"][key]
 
-    def test_template_defaults_are_safe(self):
-        """The template only watches r/test, blocks no one and changes no branding."""
+    def test_branding_values_are_valid(self, caplog):
+        """Branding in the packaged file must pass the same checks as BRAND_* (no warnings)."""
         loaded = defaults.load(defaults.PACKAGED_FILE)
-        assert loaded["config"]["subreddits"] == ["test"]
-        assert loaded["config"]["blocked_users"] == []
-        assert loaded["branding"] == {}
+        branding({}, loaded["branding"])
+        assert "defaults file" not in caplog.text
 
     def test_used_when_no_override(self, monkeypatch):
         monkeypatch.delenv("BOT_DEFAULTS_FILE", raising=False)

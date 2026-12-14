@@ -7,6 +7,7 @@ skipped when it isn't set, or fail when REQUIRE_DB is set. Everything else
 runs without a database.
 """
 
+import json
 import os
 
 import pytest
@@ -14,6 +15,31 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from redditbot import db as redditbot_db
+
+# ─────────────────────────────────────────────
+#  Defaults file
+# ─────────────────────────────────────────────
+# Tests use this neutral file instead of the packaged defaults.json, so a bot
+# built on the template can change its defaults.json without breaking tests.
+# test_defaults.py checks the packaged file itself.
+TEST_DEFAULTS = {
+    "subreddits":    ["test"],
+    "trigger_words": ["help me", "anyone know", "how do I", "confused about"],
+    "responses":     ["Test response one", "Test response two"],
+    "blocked_users": [],
+}
+
+
+@pytest.fixture(scope="session")
+def _test_defaults_file(tmp_path_factory):
+    file = tmp_path_factory.mktemp("defaults") / "defaults.json"
+    file.write_text(json.dumps(TEST_DEFAULTS), encoding="utf-8")
+    return file
+
+
+@pytest.fixture(autouse=True)
+def neutral_defaults(_test_defaults_file, monkeypatch):
+    monkeypatch.setenv("BOT_DEFAULTS_FILE", str(_test_defaults_file))
 
 
 # ─────────────────────────────────────────────
