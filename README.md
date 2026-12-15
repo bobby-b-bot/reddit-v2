@@ -1,6 +1,6 @@
 # 👑 Bobby B Bot — Reddit version
 
-![Subreddit subscribers](https://img.shields.io/reddit/subreddit-subscribers/bobby_b_bot.svg?style=social) [![ko-fi](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/L3L814HD5)
+[![CI](https://github.com/bobby-b-bot/reddit-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/bobby-b-bot/reddit-v2/actions/workflows/ci.yml) ![Subreddit subscribers](https://img.shields.io/reddit/subreddit-subscribers/bobby_b_bot.svg?style=social) [![ko-fi](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/L3L814HD5)
 
 The Reddit version of Bobby B Bot: write one of its keywords in a comment in a subreddit the bot listens on, or tag the bot's account anywhere on Reddit, and it replies with a random quote.
 
