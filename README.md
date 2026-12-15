@@ -103,6 +103,8 @@ Postgres starts first, tables are created automatically, defaults are seeded, th
 http://localhost:5000
 ```
 
+Port 5000 taken, or running two bots on one machine? Set `WEB_UI_PORT` (e.g. `WEB_UI_PORT=5001`) in `.env` or your deployment tool's settings, instead of editing `docker-compose.yml`, so updates never conflict with your change.
+
 Log in with `WEB_UI_USERNAME` (default `admin`) and `WEB_UI_PASSWORD`. **If `WEB_UI_PASSWORD` is empty, the UI only listens on `127.0.0.1` inside the container and is not reachable from your browser.** This is deliberate, so the UI is never exposed without a password.
 
 > On first run the bot only watches **r/test** (set in [`defaults.json`](#-making-your-own-bot)). Change the subreddits in the UI once you're happy with your triggers and responses, and check each subreddit's rules on bots first.
@@ -188,7 +190,7 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `POSTGRES_PASSWORD` | ✅ (Docker) | — | Password for the bundled Postgres |
 | `WEB_UI_USERNAME` | ❌ | `admin` | Web UI login username |
 | `WEB_UI_PASSWORD` | ❌ | _(empty)_ | Web UI password. Empty = UI only on `127.0.0.1` |
-| `WEB_UI_HOST` / `WEB_UI_PORT` | ❌ | `0.0.0.0` / `5000` | Web UI bind address |
+| `WEB_UI_HOST` / `WEB_UI_PORT` | ❌ | `0.0.0.0` / `5000` | Web UI bind address and port. With Docker Compose, `WEB_UI_PORT` is the port on the host (the container always uses 5000) |
 | `BRAND_*` | ❌ | — | Web UI branding, see [Branding](#-branding) |
 | `BOT_DEFAULTS_FILE` | ❌ | _(built-in)_ | Path to your own first-run defaults file, see [Making your own bot](#-making-your-own-bot) |
 | `TRIGGER_MATCH` | ❌ | `substring` | `substring`: match anywhere in the text. `word`: whole words only |
