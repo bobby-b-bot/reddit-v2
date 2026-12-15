@@ -187,7 +187,8 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `REDDIT_PASSWORD` | ✅ | — | Bot's Reddit password |
 | `REDDIT_USER_AGENT` | ❌ | `python:reddit-trigger-bot:v1.0 (by /u/<username>)` | Reddit API user agent |
 | `DATABASE_URL` | ✅ (non-Docker) | — | Postgres connection string |
-| `POSTGRES_PASSWORD` | ✅ (Docker) | — | Password for the bundled Postgres |
+| `POSTGRES_PASSWORD` | ✅ (Docker) | — | Password for the bundled Postgres. Any characters work. Postgres only reads it when it first creates the database: to change it later, see [Changing the database password](#changing-the-database-password) |
+| `DATABASE_PASSWORD` | ❌ | — | Password for `DATABASE_URL`, given separately so any characters work (in the URL, `%` `@` `/` `:` `#` would break it). Docker Compose sets it from `POSTGRES_PASSWORD` |
 | `WEB_UI_USERNAME` | ❌ | `admin` | Web UI login username |
 | `WEB_UI_PASSWORD` | ❌ | _(empty)_ | Web UI password. Empty = UI only on `127.0.0.1` |
 | `WEB_UI_HOST` / `WEB_UI_PORT` | ❌ | `0.0.0.0` / `5000` | Web UI bind address and port. With Docker Compose, `WEB_UI_PORT` is the port on the host (the container always uses 5000) |
@@ -362,6 +363,16 @@ docker compose up -d --build bot     # rebuild after code changes
 docker compose down                  # stop all services
 docker compose down -v               # stop and wipe the database
 ```
+
+### Changing the database password
+
+Postgres reads `POSTGRES_PASSWORD` only when it first creates the database, so changing the variable alone locks the bot out. Change it inside Postgres first:
+
+```bash
+docker compose exec db psql -U bot_user -d reddit_bot -c '\password bot_user'   # asks for the new one twice
+```
+
+Then set `POSTGRES_PASSWORD` to the same value (in `.env` or your deployment tool) and run `docker compose up -d`. A long random password made of letters and digits, e.g. from `openssl rand -hex 24`, is easiest to copy around.
 
 ### Releases and images
 
