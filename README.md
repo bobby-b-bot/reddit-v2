@@ -72,6 +72,16 @@ docker compose up -d     # restart the bot on it
 
 To go back, set `BOT_VERSION` to the previous release and run the same two commands. Changed the code yourself? `docker compose up -d --build` builds it from this folder instead.
 
+### Changing the database password
+
+Postgres reads `POSTGRES_PASSWORD` only when it first creates the database, so changing the variable alone locks the bot out. Change it inside Postgres first:
+
+```bash
+docker compose exec db psql -U bot_user -d reddit_bot -c '\password bot_user'   # asks for the new one twice
+```
+
+Then set `POSTGRES_PASSWORD` to the same value (in `.env` or Dockhand / Portainer) and run `docker compose up -d`. A long random password made of letters and digits, e.g. from `openssl rand -hex 24`, is easiest to copy around.
+
 ---
 
 ## 🔄 Updating from the template
