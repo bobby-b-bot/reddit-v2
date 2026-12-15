@@ -452,6 +452,8 @@ If the bot can't log in to Reddit, it keeps running and retries, waiting `STREAM
 3. Make sure `ruff check .` and `pytest` pass
 4. Commit, push, and open a Pull Request
 
+More in the [contributing guide](.github/CONTRIBUTING.md). Please follow the [Code of Conduct](.github/CODE_OF_CONDUCT.md), and report security problems privately as the [security policy](.github/SECURITY.md) explains. Made your own bot from this template? Adapt these files (and the issue forms in `.github/ISSUE_TEMPLATE`) to it.
+
 ---
 
 ## 📄 License

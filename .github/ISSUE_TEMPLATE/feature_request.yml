@@ -1,0 +1,15 @@
+name: Feature request
+description: An idea to make the bot better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What the bot should do, and the problem it would solve for you.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything you've tried instead?

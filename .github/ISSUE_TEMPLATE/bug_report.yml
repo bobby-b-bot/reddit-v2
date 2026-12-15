@@ -1,0 +1,26 @@
+name: Bug report
+description: The bot did something wrong, or didn't do what the README says.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Found a security problem?** Don't post it here: use the Security tab → **Report a vulnerability**.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what the bot did instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release you run (e.g. 1.0.1), or the commit if you built it yourself.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant lines from `docker compose logs bot`. **Remove credentials and passwords first.**
+      render: text
