@@ -53,7 +53,7 @@ The [Discord](https://github.com/bobby-b-bot/discord) and [Telegram](https://git
    docker compose up -d
    ```
 
-4. Open the control panel at http://localhost:5000 and log in as `admin` with `WEB_UI_PASSWORD`.
+4. Open the control panel at http://localhost:5000 and log in as `admin` with `WEB_UI_PASSWORD`. Port 5000 taken? Set `WEB_UI_PORT` (e.g. `WEB_UI_PORT=5001`) in `.env` or Dockhand / Portainer instead of editing `docker-compose.yml`.
 
 > ⚠️ **A new install starts replying right away** in all the subreddits listed above, with the three keywords and 68 quotes. To try it somewhere safe first, point `BOT_DEFAULTS_FILE` at a file of your own (see the template docs below) before the first start.
 
