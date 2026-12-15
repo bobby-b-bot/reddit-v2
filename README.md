@@ -201,6 +201,7 @@ Stored in the **`bot_config` Postgres table** and edited in the Web UI:
 | `STREAM_PAUSE_ON_ERROR` | ❌ | `60` | Seconds to wait after a Reddit/network error. Also the first wait after a failed login, which then doubles up to 15 minutes |
 | `LOG_LEVEL` | ❌ | `INFO` | Logging level |
 | `LOG_FILE` | ❌ | _(empty)_ | Also log to this file (stdout is always on) |
+| `TIMEZONE` | ❌ | `UTC` | Timezone for log timestamps and the analytics tab's default, as an IANA name like `Europe/London` or `America/Sao_Paulo` |
 
 All rate limits are off (`0`) by default. Without them, the only brakes are Reddit's own limits on the account. A broad trigger (with substring matching, `the` matches almost every comment) or a burst of mentions can then post many replies quickly, which risks bans from subreddits or the account being flagged as spam. Consider an hourly cap sized above your normal traffic, e.g. `MAX_REPLIES_PER_HOUR=60`.
 
@@ -322,7 +323,8 @@ Saved values are checked before they're stored: subreddit names and usernames mu
 - **Replies over time** — sparkline chart with 7d / 30d / 90d toggle; a dashed line shows the mentions, and hovering a day shows the keyword/mention split
 - **Replies by type** — trigger word vs tagged (u/YourBot)
 - **Top subreddits**, **top trigger words**, **top authors**
-- **Activity by hour** and **by day of week** (UTC)
+- **Activity by hour** and **by day of week**
+- **Timezone picker** — days, hours and dates are shown in the bot's `TIMEZONE` (UTC unless set); pick another timezone, such as your browser's, and this browser remembers it
 
 ### 🎨 Branding
 
@@ -364,13 +366,14 @@ docker compose down -v               # stop and wipe the database
 ## 📊 Analytics API
 
 ```
-GET /api/stats?days=30
+GET /api/stats?days=30&tz=Europe/London
 ```
 
-`days` (1–365, default 30) controls the `over_time` window: one entry per UTC day, oldest first and ending today, with zeros for days without replies. Returns:
+`days` (1–365, default 30) controls the `over_time` window: one entry per day, oldest first and ending today, with zeros for days without replies. `tz` (default: `TIMEZONE`) is the IANA timezone that days and hours are counted in; an unknown name returns `400`. `first_reply` and `last_reply` are always UTC timestamps. Returns:
 
 ```json
 {
+  "timezone":     "Europe/London",
   "overview":     { "total_replies": 42, "keyword_replies": 35, "mention_replies": 7,
                     "unique_subreddits": 3, ... },
   "by_subreddit": [ { "subreddit": "learnpython", "replies": 20 }, ... ],
@@ -404,7 +407,7 @@ GET /api/stats?days=30
 
 ## 📝 Logging
 
-The bot logs to **stdout** (visible in `docker compose logs`). Set `LOG_FILE` to also write to a file.
+The bot logs to **stdout** (visible in `docker compose logs`). Set `LOG_FILE` to also write to a file. Timestamps are in `TIMEZONE` (UTC unless set) and end with the UTC offset, e.g. `2026-01-31 09:15:02,481 -0300`.
 
 - `INFO` — normal operation (trigger found, reply sent, rate limit hit, config reloaded)
 - `WARNING` — recoverable issues (Reddit API rejected a reply, DB poll failure)

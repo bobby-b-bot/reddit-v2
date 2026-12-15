@@ -316,6 +316,18 @@
     .stats-refresh button {
       background: none; border: none; color: #58a6ff; cursor: pointer; font-size: .75rem;
     }
+
+    .tz-row {
+      max-width: 1100px;
+      margin: 0 auto 1rem;
+      display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5rem;
+      font-size: .8rem; color: #8b949e;
+    }
+    .tz-row select {
+      background: #21262d; border: 1px solid #30363d; border-radius: 5px;
+      color: #c9d1d9; font-size: .8rem; padding: 3px 6px; max-width: 100%;
+    }
+    #tz-error { color: #f85149; }
   </style>
 </head>
 <body>
@@ -388,6 +400,13 @@
 <!-- ══════════════════ ANALYTICS TAB ══════════════════ -->
 <div id="tab-stats" class="tab-panel">
 
+  <!-- Timezone for days, hours and dates below (saved in this browser) -->
+  <div class="tz-row">
+    <label for="tz-select">🌍 Timezone</label>
+    <select id="tz-select" onchange="setTimezone(this.value)"></select>
+    <span id="tz-error"></span>
+  </div>
+
   <!-- Overview KPI cards -->
   <div class="stat-grid">
     <div class="stat-card"><div class="val" id="s-total">—</div><div class="lbl">Total Replies</div></div>
@@ -433,7 +452,7 @@
 
     <!-- By hour -->
     <div class="chart-card">
-      <h3>🕐 Activity by Hour (UTC)</h3>
+      <h3 id="hours-title">🕐 Activity by Hour</h3>
       <div class="bar-list" id="bar-hours"></div>
     </div>
 
@@ -629,6 +648,35 @@
   // ── Analytics ───────────────────────────────────────────
   let _activeDays = 7;
 
+  // Timezone: the server's TIMEZONE unless this browser picked another one.
+  const SERVER_TZ = {{ default_timezone|tojson }};
+  const TZ_KEY    = "statsTimezone";
+  let _tz = localStorage.getItem(TZ_KEY) || SERVER_TZ;
+
+  function initTimezones() {
+    const select  = document.getElementById("tz-select");
+    const browser = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    let zones = [];
+    try { zones = Intl.supportedValuesOf("timeZone"); } catch (e) { /* older browser */ }
+    const opts = [[SERVER_TZ, "Bot default (" + SERVER_TZ + ")"]];
+    if (browser && browser !== SERVER_TZ) opts.push([browser, "This browser (" + browser + ")"]);
+    const seen = new Set(opts.map(o => o[0]));
+    for (const z of ["UTC", ...zones]) {
+      if (!seen.has(z)) { seen.add(z); opts.push([z, z.replace(/_/g, " ")]); }
+    }
+    if (!seen.has(_tz)) opts.push([_tz, _tz]);
+    select.innerHTML = "";
+    for (const [value, label] of opts) select.add(new Option(label, value));
+    select.value = _tz;
+  }
+
+  function setTimezone(tz) {
+    _tz = tz;
+    if (tz === SERVER_TZ) localStorage.removeItem(TZ_KEY);
+    else localStorage.setItem(TZ_KEY, tz);
+    loadStats();
+  }
+
   function setDays(d, btn) {
     _activeDays = d;
     document.querySelectorAll(".days-btn").forEach(b => b.classList.remove("active"));
@@ -637,10 +685,14 @@
   }
 
   function loadStats() {
-    fetch("/api/stats?days=" + _activeDays)
+    if (!document.getElementById("tz-select").options.length) initTimezones();
+    const tzError = document.getElementById("tz-error");
+    fetch("/api/stats?days=" + _activeDays + "&tz=" + encodeURIComponent(_tz))
       .then(r => r.json())
       .then(data => {
-        if (data.error) { console.error(data.error); return; }
+        if (data.error) { console.error(data.error); tzError.textContent = data.error; return; }
+        tzError.textContent = "";
+        document.getElementById("hours-title").textContent = "🕐 Activity by Hour (" + data.timezone + ")";
         renderOverview(data.overview);
         renderBars("bar-subreddits", data.by_subreddit, "subreddit", "replies", "");
         renderBars("bar-sources",    data.by_source,    "source",    "replies", "green",  s => SOURCE_LABELS[s] || s, true);
@@ -649,7 +701,7 @@
         renderBars("bar-dow",        data.by_dow,       "day",       "replies", "purple");
         renderBars("bar-authors",    data.top_authors,  "author",    "triggers","orange", null, true);
         renderSparkline(data.over_time);
-        document.getElementById("stats-ts").textContent = new Date().toLocaleTimeString();
+        document.getElementById("stats-ts").textContent = fmtInTz(new Date(), { timeStyle: "medium" });
       })
       .catch(e => console.error("Stats fetch error:", e));
   }
@@ -664,6 +716,8 @@
     document.getElementById("s-authors").textContent = o.unique_authors   ?? "—";
     document.getElementById("s-first").textContent   = o.first_reply ? fmtDate(o.first_reply) : "—";
     document.getElementById("s-last").textContent    = o.last_reply  ? fmtDate(o.last_reply)  : "—";
+    document.getElementById("s-last").title          = o.last_reply
+      ? fmtInTz(new Date(o.last_reply), { dateStyle: "medium", timeStyle: "short" }) + " (" + _tz + ")" : "";
   }
 
   function renderBars(containerId, rows, labelKey, valKey, colorClass, labelFmt, wide) {
@@ -718,9 +772,14 @@
         </circle>`).join("")}`;
   }
 
+  // Format a Date in the chosen timezone (falls back to the browser's if it doesn't know it).
+  function fmtInTz(d, opts) {
+    try { return d.toLocaleString(undefined, { ...opts, timeZone: _tz }); }
+    catch (e) { return d.toLocaleString(undefined, opts); }
+  }
+
   function fmtDate(iso) {
-    const d = new Date(iso);
-    return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    return fmtInTz(new Date(iso), { month: "short", day: "numeric", year: "numeric" });
   }
 </script>
 </body>

@@ -63,6 +63,7 @@ services:
       STREAM_PAUSE_ON_ERROR: ${STREAM_PAUSE_ON_ERROR:-}
       LOG_LEVEL:             ${LOG_LEVEL:-}
       LOG_FILE:              ${LOG_FILE:-}
+      TIMEZONE:              ${TIMEZONE:-}
 
       # Branding
       BRAND_NAME:         ${BRAND_NAME:-}

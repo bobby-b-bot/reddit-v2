@@ -12,25 +12,41 @@ Bot runs in the main thread; Web UI runs in a background daemon thread.
 import logging
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from redditbot import bot, config, db, defaults, web_ui
 
 log = logging.getLogger("redditbot")
 
 
+class ZoneFormatter(logging.Formatter):
+    """Timestamps in a chosen timezone, with its UTC offset: 2026-01-31 09:15:02,481 -0300."""
+
+    def __init__(self, fmt: str, tz: str) -> None:
+        super().__init__(fmt)
+        self.tz = ZoneInfo(tz)
+
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        moment = datetime.fromtimestamp(record.created, self.tz)
+        return f"{moment:%Y-%m-%d %H:%M:%S},{int(record.msecs):03d} {moment:%z}"
+
+
+LOG_FORMAT = "%(asctime)s  [%(levelname)s]  %(name)s: %(message)s"
+
+
 def setup_logging() -> None:
-    """Log to stdout, and also to LOG_FILE if set."""
+    """Log to stdout, and also to LOG_FILE if set, with times in TIMEZONE."""
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if config.LOG_FILE:
         path = Path(config.LOG_FILE)
         path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(path, encoding="utf-8"))
-    logging.basicConfig(
-        level=config.LOG_LEVEL,
-        format="%(asctime)s  [%(levelname)s]  %(name)s: %(message)s",
-        handlers=handlers,
-    )
+    formatter = ZoneFormatter(LOG_FORMAT, config.TIMEZONE)
+    for handler in handlers:
+        handler.setFormatter(formatter)
+    logging.basicConfig(level=config.LOG_LEVEL, handlers=handlers)
 
 
 def main() -> None:

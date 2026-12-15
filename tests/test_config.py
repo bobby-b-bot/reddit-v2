@@ -69,6 +69,32 @@ class TestBoolAndChoice:
             config._choice("SOME_MODE", "substring", {"substring", "word"})
 
 
+class TestTimezone:
+    @pytest.mark.parametrize("raw, expected", [
+        ("UTC", "UTC"), ("utc", "UTC"), (" Europe/London ", "Europe/London"),
+        ("america/sao_paulo", "America/Sao_Paulo"),
+    ])
+    def test_canonical_name(self, raw, expected):
+        assert config.timezone_name(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["", "Mars/Olympus", "../etc/passwd", "/etc/localtime", "UTC; x"])
+    def test_unknown_names(self, raw):
+        assert config.timezone_name(raw) is None
+
+    def test_default_is_utc(self, monkeypatch):
+        monkeypatch.setenv("SOME_TZ", "")
+        assert config._timezone("SOME_TZ", "UTC") == "UTC"
+
+    def test_from_environment(self, monkeypatch):
+        monkeypatch.setenv("SOME_TZ", "asia/tokyo")
+        assert config._timezone("SOME_TZ", "UTC") == "Asia/Tokyo"
+
+    def test_invalid(self, monkeypatch):
+        monkeypatch.setenv("SOME_TZ", "Brazil Time")
+        with pytest.raises(ValueError, match="SOME_TZ must be a timezone name"):
+            config._timezone("SOME_TZ", "UTC")
+
+
 class TestComposeWiring:
     """docker-compose.yml must pass every variable the app reads into the bot container."""
 
@@ -80,7 +106,7 @@ class TestComposeWiring:
         for path in (ROOT / "src" / "redditbot").glob("*.py"):
             source = path.read_text(encoding="utf-8")
             names |= set(re.findall(
-                r'(?:\bget|_int|_float|_bool|_choice|environ\.get)\("([A-Z][A-Z0-9_]+)"', source,
+                r'(?:\bget|_int|_float|_bool|_choice|_timezone|environ\.get)\("([A-Z][A-Z0-9_]+)"', source,
             ))
         names |= {f"BRAND_{key.upper()}" for key in BRAND_DEFAULTS}
         return names - self.NOT_IN_COMPOSE
@@ -93,7 +119,7 @@ class TestComposeWiring:
     def test_finds_variables(self):
         # Guard against the regexes silently matching nothing
         assert {"REDDIT_CLIENT_ID", "WEB_UI_PASSWORD", "MAX_REPLIES_PER_HOUR", "BRAND_NAME",
-                "TRIGGER_MATCH", "REPLY_TO_MENTIONS"} <= self._variables_read_by_app()
+                "TRIGGER_MATCH", "REPLY_TO_MENTIONS", "TIMEZONE"} <= self._variables_read_by_app()
 
     def test_every_variable_is_passed_to_the_container(self):
         missing = self._variables_read_by_app() - self._compose_bot_environment()

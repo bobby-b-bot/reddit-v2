@@ -18,6 +18,7 @@ dependencies = [
     "psycopg[binary]>=3.1.0",
     "psycopg-pool>=3.2.0",
     "waitress>=3.0.0",
+    "tzdata>=2024.1",   # timezone names on systems without them (Windows, slim images)
 ]
 
 [project.optional-dependencies]

@@ -318,6 +318,20 @@ class TestStatsByHour:
         assert result[14]["replies"] == 2
         assert result[9]["replies"] == 1
 
+    def test_counts_in_another_timezone(self, db_conn):
+        # 14:00 UTC is 11:00 in São Paulo (UTC-3) and 23:00 in Tokyo (UTC+9)
+        _insert_reply(db_conn, "c1", replied_at="2026-09-01 14:00:00+00")
+        assert db.stats_by_hour("America/Sao_Paulo")[11]["replies"] == 1
+        assert db.stats_by_hour("Asia/Tokyo")[23]["replies"] == 1
+        assert db.stats_by_hour("Asia/Tokyo")[14]["replies"] == 0
+
+    def test_follows_daylight_saving_time(self, db_conn):
+        # 12:00 UTC is 13:00 in London in summer (BST) and 12:00 in winter (GMT)
+        _insert_reply(db_conn, "summer", replied_at="2026-07-01 12:00:00+00")
+        _insert_reply(db_conn, "winter", replied_at="2026-01-01 12:00:00+00")
+        result = db.stats_by_hour("Europe/London")
+        assert (result[13]["replies"], result[12]["replies"]) == (1, 1)
+
 
 class TestStatsByDayOfWeek:
     def test_always_returns_7_days(self, db_conn):
@@ -330,6 +344,12 @@ class TestStatsByDayOfWeek:
         _insert_reply(db_conn, "c2", replied_at="2026-09-07 12:00:00+00")
         monday = next(r for r in db.stats_by_day_of_week() if r["day"] == "Mon")
         assert monday["replies"] == 2
+
+    def test_counts_in_another_timezone(self, db_conn):
+        # Monday 02:00 UTC is still Sunday evening in New York
+        _insert_reply(db_conn, "c1", replied_at="2026-09-07 02:00:00+00")
+        by_day = {r["day"]: r["replies"] for r in db.stats_by_day_of_week("America/New_York")}
+        assert (by_day["Sun"], by_day["Mon"]) == (1, 0)
 
 
 def _utc_today(conn):
@@ -381,6 +401,24 @@ class TestStatsOverTime:
         day = db.stats_over_time(days=30)[-1]
         assert (day["replies"], day["keyword"], day["mention"]) == (3, 2, 1)
 
+    @pytest.mark.parametrize("tz", ["Pacific/Kiritimati", "Pacific/Pago_Pago"])  # UTC+14, UTC-11
+    def test_days_end_today_in_the_timezone(self, db_conn, tz):
+        today = db_conn.execute(
+            "SELECT (now() AT TIME ZONE %s::text)::date AS d", (tz,)
+        ).fetchone()["d"]
+        rows = db.stats_over_time(days=3, tz=tz)
+        assert [r["day"] for r in rows] == [(today - timedelta(days=n)).isoformat() for n in (2, 1, 0)]
+
+    @pytest.mark.parametrize("tz", ["Pacific/Kiritimati", "Pacific/Pago_Pago", "Asia/Kolkata"])
+    def test_days_split_at_local_midnight(self, db_conn, tz):
+        # One reply in the last minute of yesterday and one at the start of today, local time
+        midnight = db_conn.execute(
+            "SELECT (now() AT TIME ZONE %(tz)s::text)::date::timestamp AT TIME ZONE %(tz)s::text AS m",
+            {"tz": tz},
+        ).fetchone()["m"]
+        _insert_reply(db_conn, "yesterday", replied_at=midnight - timedelta(minutes=1))
+        _insert_reply(db_conn, "today", replied_at=midnight)
+        assert [r["replies"] for r in db.stats_over_time(days=3, tz=tz)] == [0, 1, 1]
 
 class TestStatsTopAuthors:
     def test_empty(self, db_conn):
