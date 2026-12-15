@@ -61,6 +61,17 @@ These defaults come from [`src/redditbot/defaults.json`](src/redditbot/defaults.
 
 All other settings (rate limits, matching mode, logging, timezone, branding, the analytics API, running the tests) work exactly as in the template: see the [template's README](https://github.com/fzanettini/simple-reddit-trigger-bot#readme).
 
+### Updating
+
+Each release is listed under [Releases](https://github.com/bobby-b-bot/reddit-v2/releases), with what changed and anything to do when updating, and publishes a ready-built image: `ghcr.io/bobby-b-bot/reddit-v2:<version>`. `docker-compose.yml` runs that image. To stay on one release, set `BOT_VERSION` (e.g. `BOT_VERSION=2.0.0`) in `.env` or Dockhand / Portainer; unset means the latest.
+
+```bash
+docker compose pull      # download the release's image
+docker compose up -d     # restart the bot on it
+```
+
+To go back, set `BOT_VERSION` to the previous release and run the same two commands. Changed the code yourself? `docker compose up -d --build` builds it from this folder instead.
+
 ---
 
 ## 🔄 Updating from the template
