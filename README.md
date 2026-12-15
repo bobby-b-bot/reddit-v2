@@ -376,7 +376,7 @@ git tag -a v1.2.0 -m "What changed, and what to do when updating"
 git push origin v1.2.0
 ```
 
-The **Release** workflow then runs the tests, publishes `ghcr.io/<you>/<repo>:1.2.0` and creates the GitHub release. The image is private at first: make it public under your profile's **Packages** → the package → **Package settings** if others should pull it.
+The **Release** workflow then runs the tests, publishes `ghcr.io/<you>/<repo>:1.2.0` and creates the GitHub release. The image gets the repo's visibility: anyone can pull it from a public repo, while a private repo's image needs `docker login ghcr.io` first.
 
 ---
 
