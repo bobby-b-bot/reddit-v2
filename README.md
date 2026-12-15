@@ -59,7 +59,7 @@ The [Discord](https://github.com/bobby-b-bot/discord) and [Telegram](https://git
 
 These defaults come from [`src/redditbot/defaults.json`](src/redditbot/defaults.json) and are only used for an **empty** database. After the first start, the control panel is where subreddits, keywords, quotes and blocked users are changed; editing the file then has no effect.
 
-All other settings (rate limits, matching mode, logging, branding, the analytics API, running the tests) work exactly as in the template: see the [template's README](https://github.com/fzanettini/simple-reddit-trigger-bot#readme).
+All other settings (rate limits, matching mode, logging, timezone, branding, the analytics API, running the tests) work exactly as in the template: see the [template's README](https://github.com/fzanettini/simple-reddit-trigger-bot#readme).
 
 ---
 

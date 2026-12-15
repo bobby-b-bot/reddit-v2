@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from redditbot import bot_state, db, web_ui
+from redditbot import bot_state, config, db, web_ui
 
 VALID_PAYLOAD = {
     "subreddits":    ["learnpython", "Python"],
@@ -93,6 +93,12 @@ def test_index_returns_html(app_client):
     resp = app_client.get("/")
     assert resp.status_code == 200
     assert b"Reddit Bot" in resp.data
+
+
+def test_index_passes_default_timezone_to_page(app_client, monkeypatch):
+    monkeypatch.setattr(config, "TIMEZONE", "Europe/London")
+    html = app_client.get("/").get_data(as_text=True)
+    assert 'const SERVER_TZ = "Europe/London";' in html
 
 
 class TestBrandingPage:
@@ -244,7 +250,19 @@ class TestStatsParams:
         for name in ("stats_overview", "stats_by_subreddit", "stats_by_source", "stats_by_trigger",
                      "stats_by_hour", "stats_by_day_of_week", "stats_top_authors"):
             monkeypatch.setattr(db, name, lambda *a, **kw: [])
-        monkeypatch.setattr(db, "stats_over_time", lambda days: seen.append(days) or [])
+        monkeypatch.setattr(db, "stats_over_time", lambda days, tz: seen.append(days) or [])
+        return seen
+
+    @pytest.fixture
+    def zones_seen(self, monkeypatch):
+        """The timezone each query that groups by day or hour was given."""
+        seen = {}
+        for name in ("stats_overview", "stats_by_subreddit", "stats_by_source", "stats_by_trigger",
+                     "stats_top_authors"):
+            monkeypatch.setattr(db, name, lambda *a, **kw: [])
+        monkeypatch.setattr(db, "stats_by_hour", lambda tz: seen.update(hour=tz) or [])
+        monkeypatch.setattr(db, "stats_by_day_of_week", lambda tz: seen.update(dow=tz) or [])
+        monkeypatch.setattr(db, "stats_over_time", lambda days, tz: seen.update(days=tz) or [])
         return seen
 
     def test_invalid_days_returns_400(self, app_client, days_seen):
@@ -258,6 +276,26 @@ class TestStatsParams:
     def test_defaults_to_30(self, app_client, days_seen):
         app_client.get("/api/stats")
         assert days_seen == [30]
+
+    def test_timezone_defaults_to_config(self, app_client, zones_seen, monkeypatch):
+        monkeypatch.setattr(config, "TIMEZONE", "Europe/London")
+        resp = app_client.get("/api/stats")
+        assert resp.get_json()["timezone"] == "Europe/London"
+        assert zones_seen == {"hour": "Europe/London", "dow": "Europe/London", "days": "Europe/London"}
+
+    def test_timezone_from_query(self, app_client, zones_seen):
+        # Any capitalisation is accepted and passed on in its canonical spelling
+        resp = app_client.get("/api/stats?tz=america/sao_paulo")
+        assert resp.status_code == 200
+        assert resp.get_json()["timezone"] == "America/Sao_Paulo"
+        assert set(zones_seen.values()) == {"America/Sao_Paulo"}
+
+    @pytest.mark.parametrize("tz", ["Mars/Olympus", "../../etc/passwd", "UTC'; DROP TABLE x;--", "x" * 500])
+    def test_unknown_timezone_returns_400(self, app_client, zones_seen, tz):
+        resp = app_client.get("/api/stats", query_string={"tz": tz})
+        assert resp.status_code == 400
+        assert "Unknown timezone" in resp.get_json()["error"]
+        assert zones_seen == {}
 
 
 # ─────────────────────────────────────────────
@@ -407,6 +445,11 @@ class TestWithDatabase:
         assert data["by_trigger"][0]["trigger"] == "help me"
         assert data["top_authors"][0]["author"] == "alice"
         assert data["over_time"][-1]["replies"] == 1
+
+    def test_stats_in_another_timezone(self, client):
+        data = client.get("/api/stats?days=7&tz=Asia/Tokyo").get_json()
+        assert data["timezone"] == "Asia/Tokyo"
+        assert len(data["over_time"]) == 7 and len(data["by_hour"]) == 24
 
     def test_stats_split_keyword_and_mention(self, client):
         db.save_replied_id("k1", subreddit="python", trigger="help me", author="alice")

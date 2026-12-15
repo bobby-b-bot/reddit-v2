@@ -115,7 +115,7 @@ def too_large(_err):
 @app.route("/")
 @_auth_required
 def index():
-    return render_template("index.html", brand=_branding())
+    return render_template("index.html", brand=_branding(), default_timezone=config.TIMEZONE)
 
 
 @app.route("/api/data", methods=["GET"])
@@ -171,15 +171,22 @@ def get_stats():
         return jsonify({"error": "'days' must be an integer"}), 400
     days = max(1, min(days, 365))
 
+    # Days and hours are counted in this timezone; TIMEZONE unless the browser picks one.
+    requested_tz = request.args.get("tz", "")[:64]
+    tz = config.timezone_name(requested_tz) if requested_tz else config.TIMEZONE
+    if tz is None:
+        return jsonify({"error": f"Unknown timezone {requested_tz!r}"}), 400
+
     try:
         return jsonify({
+            "timezone":     tz,
             "overview":     db.stats_overview(),
             "by_subreddit": db.stats_by_subreddit(),
             "by_source":    db.stats_by_source(),
             "by_trigger":   db.stats_by_trigger(),
-            "by_hour":      db.stats_by_hour(),
-            "by_dow":       db.stats_by_day_of_week(),
-            "over_time":    db.stats_over_time(days),
+            "by_hour":      db.stats_by_hour(tz),
+            "by_dow":       db.stats_by_day_of_week(tz),
+            "over_time":    db.stats_over_time(days, tz),
             "top_authors":  db.stats_top_authors(),
         })
     except Exception:

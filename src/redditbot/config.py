@@ -5,9 +5,11 @@ Bot behaviour that is edited at runtime (subreddits, triggers, responses,
 blocked users) lives in Postgres instead — see redditbot.watcher.
 """
 
+import functools
 import logging
 import os
 import re
+import zoneinfo
 from collections.abc import Mapping
 
 from dotenv import load_dotenv
@@ -64,6 +66,30 @@ def _choice(name: str, default: str, choices: set[str]) -> str:
     return value
 
 
+@functools.cache
+def _timezones_by_lower_name() -> dict[str, str]:
+    return {name.lower(): name for name in zoneinfo.available_timezones()}
+
+
+def timezone_name(name: str) -> str | None:
+    """
+    The canonical spelling of IANA timezone *name* ("america/sao_paulo" ->
+    "America/Sao_Paulo"), or None if there is no such timezone. Only names from
+    the timezone database are accepted, so the result is safe to pass on.
+    """
+    return _timezones_by_lower_name().get(name.strip().lower()) if name else None
+
+
+def _timezone(name: str, default: str) -> str:
+    raw = get(name, default)
+    canonical = timezone_name(raw)
+    if canonical is None:
+        raise ValueError(
+            f"{name} must be a timezone name such as UTC, Europe/London or America/New_York, got {raw!r}"
+        )
+    return canonical
+
+
 # ── Reddit API credentials (required) ──
 REDDIT_CLIENT_ID     = get("REDDIT_CLIENT_ID")
 REDDIT_CLIENT_SECRET = get("REDDIT_CLIENT_SECRET")
@@ -103,6 +129,11 @@ WEB_UI_HOST = get("WEB_UI_HOST", "0.0.0.0")
 # ── Logging ──
 LOG_LEVEL = get("LOG_LEVEL", "INFO").upper()
 LOG_FILE  = get("LOG_FILE")  # empty = log to stdout only
+
+# ── Timezone ──
+# Used for log timestamps and as the analytics tab's default (each browser can
+# pick another one there). Replies are always stored in UTC.
+TIMEZONE = _timezone("TIMEZONE", "UTC")
 
 
 # ── Web UI branding (all optional) ──

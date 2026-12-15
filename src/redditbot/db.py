@@ -311,29 +311,29 @@ def stats_by_trigger(limit: int = 10) -> list[dict]:
     return [{"trigger": r["trigger"], "hits": r["hits"]} for r in rows]
 
 
-def stats_by_hour() -> list[dict]:
-    """Reply count grouped by hour-of-day (0–23, UTC)."""
+def stats_by_hour(tz: str = "UTC") -> list[dict]:
+    """Reply count grouped by hour-of-day (0–23) in timezone *tz*."""
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT EXTRACT(HOUR FROM replied_at AT TIME ZONE 'UTC')::int AS hour,
+            SELECT EXTRACT(HOUR FROM replied_at AT TIME ZONE %(tz)s::text)::int AS hour,
                    COUNT(*) AS replies
             FROM replied_comments
             GROUP BY hour
-        """).fetchall()
+        """, {"tz": tz}).fetchall()
     data = {r["hour"]: r["replies"] for r in rows}
     return [{"hour": h, "replies": data.get(h, 0)} for h in range(24)]
 
 
-def stats_by_day_of_week() -> list[dict]:
-    """Reply count grouped by ISO day of week (1=Mon … 7=Sun, UTC)."""
+def stats_by_day_of_week(tz: str = "UTC") -> list[dict]:
+    """Reply count grouped by ISO day of week (1=Mon … 7=Sun) in timezone *tz*."""
     days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     with _get_pool().connection() as conn:
         rows = conn.execute("""
-            SELECT EXTRACT(ISODOW FROM replied_at AT TIME ZONE 'UTC')::int AS dow,
+            SELECT EXTRACT(ISODOW FROM replied_at AT TIME ZONE %(tz)s::text)::int AS dow,
                    COUNT(*) AS replies
             FROM replied_comments
             GROUP BY dow
-        """).fetchall()
+        """, {"tz": tz}).fetchall()
     data = {r["dow"]: r["replies"] for r in rows}
     return [{"day": days[d - 1], "replies": data.get(d, 0)} for d in range(1, 8)]
 
@@ -350,28 +350,29 @@ def stats_by_source() -> list[dict]:
     return [{"source": s, "replies": data.get(s, 0)} for s in SOURCES]
 
 
-def stats_over_time(days: int = 30) -> list[dict]:
+def stats_over_time(days: int = 30, tz: str = "UTC") -> list[dict]:
     """
-    Daily reply counts (UTC) for the last N days (today included), in total and
-    per source. Every day in the window is listed, with zeros for quiet days.
+    Daily reply counts for the last N days (today included), in total and per
+    source, with days running midnight to midnight in timezone *tz*. Every day
+    in the window is listed, with zeros for quiet days.
     """
     with _get_pool().connection() as conn:
         rows = conn.execute("""
             WITH bounds AS (
-                SELECT (now() AT TIME ZONE 'UTC')::date - (%(days)s::int - 1) AS first_day,
-                       (now() AT TIME ZONE 'UTC')::date                      AS last_day
+                SELECT (now() AT TIME ZONE %(tz)s::text)::date - (%(days)s::int - 1) AS first_day,
+                       (now() AT TIME ZONE %(tz)s::text)::date                      AS last_day
             ),
             series AS (
                 SELECT generate_series(first_day, last_day, interval '1 day')::date AS day
                 FROM bounds
             ),
             counts AS (
-                SELECT (replied_at AT TIME ZONE 'UTC')::date AS day,
+                SELECT (replied_at AT TIME ZONE %(tz)s::text)::date AS day,
                        COUNT(*) AS replies,
                        COUNT(*) FILTER (WHERE source = 'keyword') AS keyword,
                        COUNT(*) FILTER (WHERE source = 'mention') AS mention
                 FROM replied_comments, bounds
-                WHERE replied_at >= bounds.first_day::timestamp AT TIME ZONE 'UTC'
+                WHERE replied_at >= bounds.first_day::timestamp AT TIME ZONE %(tz)s::text
                 GROUP BY 1
             )
             SELECT s.day,
@@ -381,7 +382,7 @@ def stats_over_time(days: int = 30) -> list[dict]:
             FROM series s
             LEFT JOIN counts c USING (day)
             ORDER BY s.day
-        """, {"days": int(days)}).fetchall()
+        """, {"days": int(days), "tz": tz}).fetchall()
     return [
         {"day": r["day"].isoformat(), "replies": r["replies"],
          "keyword": r["keyword"], "mention": r["mention"]}

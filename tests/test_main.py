@@ -83,6 +83,24 @@ class TestSetupLogging:
             for h in file_handlers:
                 h.close()
 
+    def test_timestamps_in_configured_timezone(self, monkeypatch):
+        monkeypatch.setattr(config, "LOG_FILE", "")
+        monkeypatch.setattr(config, "TIMEZONE", "America/Sao_Paulo")
+        with patch.object(entry.logging, "basicConfig") as basic_config:
+            entry.setup_logging()
+        formatter = self._handlers(basic_config)[0].formatter
+        # 2026-07-01 15:00:00.250 UTC is 12:00 in São Paulo (UTC-3)
+        record = logging.LogRecord("redditbot", logging.INFO, __file__, 1, "hello", None, None)
+        record.created, record.msecs = 1782918000.25, 250.0
+        assert formatter.format(record) == \
+            "2026-07-01 12:00:00,250 -0300  [INFO]  redditbot: hello"
+
+    def test_timestamps_default_to_utc(self):
+        formatter = entry.ZoneFormatter(entry.LOG_FORMAT, "UTC")
+        record = logging.LogRecord("redditbot", logging.INFO, __file__, 1, "hi", None, None)
+        record.created, record.msecs = 1782918000.25, 250.0
+        assert formatter.formatTime(record) == "2026-07-01 15:00:00,250 +0000"
+
     def test_uses_configured_level(self, monkeypatch):
         monkeypatch.setattr(config, "LOG_FILE", "")
         monkeypatch.setattr(config, "LOG_LEVEL", "DEBUG")
