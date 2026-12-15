@@ -363,6 +363,21 @@ docker compose down                  # stop all services
 docker compose down -v               # stop and wipe the database
 ```
 
+### Releases and images
+
+Versions follow [semantic versioning](https://semver.org): `vMAJOR.MINOR.PATCH`, where a patch fixes bugs, a minor release adds features, and a major release needs something done when updating. Each one is listed under the repo's [Releases](https://github.com/fzanettini/simple-reddit-trigger-bot/releases), with notes on what changed and what to do.
+
+Every release also publishes a ready-built image for amd64 and arm64 (e.g. Raspberry Pi) to GitHub's container registry: `ghcr.io/fzanettini/simple-reddit-trigger-bot:<version>` (also tagged `latest`). It has the template's built-in defaults, so use it with your own `BOT_DEFAULTS_FILE`. `docker-compose.yml` builds from the folder instead, so your own changes are always included.
+
+To publish a release of your own bot, push a version tag. The message becomes the release notes:
+
+```bash
+git tag -a v1.2.0 -m "What changed, and what to do when updating"
+git push origin v1.2.0
+```
+
+The **Release** workflow then runs the tests, publishes `ghcr.io/<you>/<repo>:1.2.0` and creates the GitHub release. The image is private at first: make it public under your profile's **Packages** → the package → **Package settings** if others should pull it.
+
 ---
 
 ## 📊 Analytics API
