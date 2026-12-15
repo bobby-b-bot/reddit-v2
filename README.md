@@ -28,7 +28,7 @@ The bot only listens on those subreddits to avoid spamming others, and follows R
 | Running it | `praw.ini`, `.env`, cloning two repos side by side | One `docker compose up -d`, or a stack in Dockhand / Portainer |
 | Safety | — | Optional hourly cap, per-user cooldown and per-thread limit; automatic recovery from Reddit errors |
 
-The [Discord](https://github.com/bobby-b-bot/discord) and [Telegram](https://github.com/bobby-b-bot/telegram) versions still read the quotes from the utils repo. This version starts with a copy of them and keeps its own list in the control panel.
+The [utils](https://github.com/bobby-b-bot/utils) repo is no longer used. This version, like the [Telegram](https://github.com/bobby-b-bot/telegram-v2) and [Discord](https://github.com/bobby-b-bot/discord-v2) versions 2, starts with a copy of its quotes and keeps its own list in the control panel.
 
 ---
 
