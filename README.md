@@ -53,7 +53,7 @@ The [utils](https://github.com/bobby-b-bot/utils) repo is no longer used. This v
    docker compose up -d
    ```
 
-4. Open the control panel at http://localhost:5000 and log in as `admin` with `WEB_UI_PASSWORD`. Port 5000 taken? Set `WEB_UI_PORT` (e.g. `WEB_UI_PORT=5001`) in `.env` or Dockhand / Portainer instead of editing `docker-compose.yml`.
+4. Open the control panel at http://localhost:5000 and log in as `admin` with `WEB_UI_PASSWORD`. Port 5000 taken? Set `WEB_UI_PORT` (e.g. `WEB_UI_PORT=5001`) in `.env` or Dockhand / Portainer instead of editing `docker-compose.yml`. To keep the panel off your network, reachable only through an SSH tunnel or a reverse proxy, set `WEB_UI_BIND=127.0.0.1` the same way.
 
 > ⚠️ **A new install starts replying right away** in all the subreddits listed above, with the three keywords and 68 quotes. To try it somewhere safe first, point `BOT_DEFAULTS_FILE` at a file of your own (see the template docs below) before the first start.
 
